@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import os
@@ -12,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,7 @@ SVC_HOST = "svc.ofmanager.com"
 SVC_ORIGIN = "https://svc.ofmanager.com"
 GET_MESSAGES_TIMEOUT = 4.0
 REFRESH_HEADER = "X-OFM-Local-AI"
+FRESH_CACHE_SECONDS = 5.0
 FORWARD_HEADER_NAMES = (
     "cookie",
     "authorization",
@@ -64,7 +67,22 @@ FORWARD_HEADER_NAMES = (
     "x-trpc-source",
     "x-csrf-token",
     "x-xsrf-token",
+    "x-electron-origin",
 )
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+    "content-encoding",
+    "accept-encoding",
+}
 
 REFUSAL_PATTERNS = (
     "i can't help",
@@ -343,10 +361,43 @@ def is_message_like(item: Any) -> bool:
     return any(key in item for key in ("fromUser", "toUser", "text", "createdAt", "created_at", "timestamp", "media"))
 
 
-def normalize_message(item: dict[str, Any]) -> dict[str, Any]:
+def normalize_message(
+    item: dict[str, Any],
+    account_id: str | None = None,
+    fan_id: str | None = None,
+    outgoing: bool = False,
+) -> dict[str, Any]:
+    item = dict(item)
     if item.get("id") is None and item.get("messageId") is not None:
-        item = {**item, "id": item["messageId"]}
+        item["id"] = item["messageId"]
+    if not isinstance(item.get("fromUser"), dict) and item.get("fromUserId") is not None:
+        item["fromUser"] = {"id": item["fromUserId"]}
+    if not isinstance(item.get("toUser"), dict) and item.get("toUserId") is not None:
+        item["toUser"] = {"id": item["toUserId"]}
+    if outgoing:
+        if not isinstance(item.get("fromUser"), dict) and account_id:
+            item["fromUser"] = {"id": account_id}
+        if not isinstance(item.get("toUser"), dict) and fan_id:
+            item["toUser"] = {"id": fan_id}
     return item
+
+
+def message_party_ids(message: dict[str, Any]) -> tuple[Any, Any]:
+    """Return (from_id, to_id) from the OFManager / OnlyFans message shapes we have seen."""
+    message = normalize_message(message)
+    from_user = message.get("fromUser") if isinstance(message.get("fromUser"), dict) else {}
+    to_user = message.get("toUser") if isinstance(message.get("toUser"), dict) else {}
+    from_id = (
+        from_user.get("id")
+        if from_user.get("id") is not None
+        else message.get("fromUserId", message.get("fromId", message.get("senderId", message.get("authorId"))))
+    )
+    to_id = (
+        to_user.get("id")
+        if to_user.get("id") is not None
+        else message.get("toUserId", message.get("toId", message.get("recipientId")))
+    )
+    return from_id, to_id
 
 
 def _ids_match(left: Any, right: Any) -> bool:
@@ -357,19 +408,32 @@ def _ids_match(left: Any, right: Any) -> bool:
 
 def message_role(message: dict[str, Any], account_id: str | None, fan_id: str | None) -> str:
     """Return 'assistant' for Layla/creator messages and 'user' for the fan."""
-    from_user = message.get("fromUser") if isinstance(message.get("fromUser"), dict) else {}
-    to_user = message.get("toUser") if isinstance(message.get("toUser"), dict) else {}
-    from_id = from_user.get("id")
-    to_id = to_user.get("id")
+    from_id, to_id = message_party_ids(message)
     if fan_id and _ids_match(from_id, fan_id):
         return "user"
+    # In a 1:1 chat, any sender that is not the fan is the creator — even when
+    # accountId is an OFManager id that does not match fromUser.id (the OF id).
+    if fan_id and from_id is not None and not _ids_match(from_id, fan_id):
+        return "assistant"
     if fan_id and _ids_match(to_id, fan_id):
         return "assistant"
     if account_id and _ids_match(from_id, account_id):
         return "assistant"
     if account_id and _ids_match(to_id, account_id):
         return "user"
+    flag = message.get("isFromMe", message.get("isOwn"))
+    if flag is True:
+        return "assistant"
+    if flag is False:
+        return "user"
     return "user"
+
+
+def history_role_summary(history: list[dict[str, Any]], account_id: str | None, fan_id: str | None) -> str:
+    roles = [message_role(item, account_id, fan_id) for item in history if message_text(item)]
+    if not roles:
+        return "roles=none last=n/a"
+    return "roles=" + ",".join(roles) + f" last={roles[-1]}"
 
 
 def strip_html_text(text: str) -> str:
@@ -856,37 +920,76 @@ def get_messages_urls(account_id: str, fan_id: str, limit: int, base: str = SVC_
 
 
 def forwarded_svc_headers(source: Any) -> dict[str, str]:
-    """Copy auth/session headers from a compose request. Never logs or writes them."""
+    """Copy auth/session and tRPC headers from a compose request. Never logs or writes them."""
     headers: dict[str, str] = {}
     raw = source
     if raw is not None and not hasattr(raw, "get") and hasattr(raw, "request"):
         raw = getattr(raw.request, "headers", None)
     if raw is None:
-        return headers
-    getter = raw.get
-    canonical = {
-        "cookie": "Cookie",
-        "authorization": "Authorization",
-        "user-agent": "User-Agent",
-        "origin": "Origin",
-        "referer": "Referer",
-        "accept": "Accept",
-        "accept-language": "Accept-Language",
-        "trpc-accept": "trpc-accept",
-        "x-trpc-source": "x-trpc-source",
-        "x-csrf-token": "X-CSRF-Token",
-        "x-xsrf-token": "X-XSRF-TOKEN",
-    }
-    for name in FORWARD_HEADER_NAMES:
-        try:
-            value = getter(name)
-        except Exception:
-            value = None
-        if value:
-            headers[canonical.get(name, name)] = str(value)
+        return {"Accept": "application/json", "Accept-Encoding": "identity", REFRESH_HEADER: "1"}
+    collected: dict[str, str] = {}
+    items = None
+    try:
+        items = list(raw.items())
+    except Exception:
+        items = None
+    if items:
+        for key, value in items:
+            if key is not None and value is not None and str(value) != "":
+                collected[str(key)] = str(value)
+    getter = getattr(raw, "get", None)
+    if callable(getter):
+        for name in FORWARD_HEADER_NAMES:
+            try:
+                value = getter(name)
+            except Exception:
+                value = None
+            if value and not any(k.lower() == name for k in collected):
+                collected[name] = str(value)
+    for key, value in collected.items():
+        lower = key.lower()
+        if lower in HOP_BY_HOP_HEADERS:
+            continue
+        if lower in FORWARD_HEADER_NAMES or lower.startswith("x-") or lower.startswith("trpc-"):
+            headers[key] = value
     headers["Accept"] = "application/json"
+    headers["Accept-Encoding"] = "identity"
     headers[REFRESH_HEADER] = "1"
     return headers
+
+
+def safe_error_message(exc: BaseException) -> str:
+    """Status-safe error text for proxy.log: no cookies, tokens, or response bodies."""
+    text = str(exc).strip().replace("\n", " ")
+    text = re.sub(
+        r"(?i)((?:cookie|authorization|bearer|token|set-cookie)\s*[:=]\s*)\S+(?:\s+\S+)*",
+        r"\1<redacted>",
+        text,
+    )
+    text = re.sub(r"https?://\S+", "<url>", text)
+    detail = f"{type(exc).__name__}" + (f": {text}" if text else "")
+    return detail[:180]
+
+
+def _decode_http_body(data: bytes, encoding: str | None) -> tuple[bytes, str]:
+    enc = (encoding or "identity").split(",")[0].strip().lower() or "identity"
+    if not data:
+        return data, enc
+    if enc in {"identity", ""} and data[:2] == b"\x1f\x8b":
+        enc = "gzip"
+    try:
+        if enc == "gzip":
+            return gzip.decompress(data), enc
+        if enc == "deflate":
+            try:
+                return zlib.decompress(data), enc
+            except zlib.error:
+                return zlib.decompress(data, -zlib.MAX_WBITS), enc
+    except Exception as exc:
+        raise RuntimeError(f"OFManager returned undecompressible body encoding={enc} bytes={len(data)}") from exc
+    if enc in {"br", "brotli", "zstd"}:
+        raise RuntimeError(f"OFManager returned non-JSON encoding={enc} bytes={len(data)}")
+    return data, enc or "identity"
 
 
 def svc_json_get(url: str, headers: dict[str, str] | None = None, timeout: float = GET_MESSAGES_TIMEOUT) -> Any:
@@ -895,15 +998,23 @@ def svc_json_get(url: str, headers: dict[str, str] | None = None, timeout: float
     for key, value in (headers or {}).items():
         if not key or value is None:
             continue
-        if key.lower() in {"content-length", "host", "accept-encoding"}:
+        if key.lower() in HOP_BY_HOP_HEADERS:
             continue
         request.add_header(key, str(value))
     if not request.has_header(REFRESH_HEADER):
         request.add_header(REFRESH_HEADER, "1")
+    # Prefer uncompressed JSON; urllib cannot decode brotli/zstd.
+    request.add_header("Accept-Encoding", "identity")
+    request.add_header("Accept", "application/json")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    encoding = "identity"
+    content_type = "unknown"
+    data = b""
     try:
         with opener.open(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", errors="replace")
+            encoding = response.headers.get("Content-Encoding") or "identity"
+            content_type = (response.headers.get("Content-Type") or "unknown").split(";")[0].strip() or "unknown"
+            data = response.read() or b""
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"OFManager HTTP {exc.code}") from exc
     except TimeoutError as exc:
@@ -911,12 +1022,21 @@ def svc_json_get(url: str, headers: dict[str, str] | None = None, timeout: float
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
         raise RuntimeError(f"OFManager request failed: {type(reason).__name__}") from exc
-    if not raw.strip():
+    data, encoding = _decode_http_body(data, encoding)
+    if not data.strip():
         return {}
+    try:
+        raw = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(
+            f"OFManager returned non-JSON encoding={encoding} type={content_type} bytes={len(data)}"
+        ) from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError("OFManager returned non-JSON") from exc
+        raise RuntimeError(
+            f"OFManager returned non-JSON encoding={encoding} type={content_type} bytes={len(data)}"
+        ) from exc
 
 
 def fetch_latest_messages(
@@ -1004,6 +1124,7 @@ class OFManagerLocalAI:
     def __init__(self) -> None:
         self.chats: dict[str, list[dict[str, Any]]] = {}
         self.recent_drafts: dict[str, list[str]] = {}
+        self.chat_fetched_at: dict[str, float] = {}
         self._config: dict[str, Any] = load_config()
         self._config_mtime: float | None = None
         self.reload_config(force=True)
@@ -1033,6 +1154,17 @@ class OFManagerLocalAI:
             return []
         return sort_and_trim_messages(list(self.chats.get(key, [])), history_limit(self.reload_config()))
 
+    def _mark_fetched(self, account_id: str, fan_id: str) -> None:
+        key = cache_key(account_id, fan_id)
+        if key:
+            self.chat_fetched_at[key] = time.monotonic()
+
+    def _recent_fetch_age_s(self, account_id: str, fan_id: str) -> float | None:
+        key = cache_key(account_id, fan_id)
+        if not key or key not in self.chat_fetched_at:
+            return None
+        return time.monotonic() - self.chat_fetched_at[key]
+
     def resolve_history(
         self,
         account_id: str,
@@ -1043,6 +1175,15 @@ class OFManagerLocalAI:
         config = self.reload_config()
         limit = history_limit(config)
         if auth_headers:
+            age = self._recent_fetch_age_s(account_id, fan_id)
+            if age is not None and age < FRESH_CACHE_SECONDS:
+                history = self.cached_history(account_id, fan_id)
+                if history:
+                    safe_log(
+                        f"compose refresh skipped count={len(history)} source=fresh-cache "
+                        f"age_ms={int(age * 1000)} {history_role_summary(history, account_id, fan_id)}"
+                    )
+                    return history
             try:
                 fetched = fetch_latest_messages(
                     account_id,
@@ -1053,12 +1194,16 @@ class OFManagerLocalAI:
                 )
                 if fetched:
                     self.remember_messages(account_id, fan_id, fetched)
+                    self._mark_fetched(account_id, fan_id)
                     history = self.cached_history(account_id, fan_id)
-                    safe_log(f"compose refresh ok count={len(history)} source=fresh")
+                    safe_log(
+                        f"compose refresh ok count={len(history)} source=fresh "
+                        f"{history_role_summary(history, account_id, fan_id)}"
+                    )
                     return history
                 safe_log("compose refresh empty; using cache")
             except Exception as exc:
-                safe_log(f"compose refresh failed: {type(exc).__name__}; using cache")
+                safe_log(f"compose refresh failed: {safe_error_message(exc)}; using cache")
         return self.cached_history(account_id, fan_id)
 
     def generate_reply(
@@ -1089,7 +1234,8 @@ class OFManagerLocalAI:
             self.recent_drafts[key] = drafts[-5:]
         safe_log(
             f"LM Studio reply ok model_loaded={bool(model)} latency_ms={latency_ms} "
-            f"history={len(history)} last_role={messages[-1]['role'] if messages else 'n/a'}"
+            f"history={len(history)} {history_role_summary(history, account_id, fan_id)} "
+            f"prompt_last={messages[-1]['role'] if messages else 'n/a'}"
         )
         return format_compose_response(text, model, latency_ms)
 
@@ -1189,7 +1335,12 @@ class OFManagerLocalAI:
             messages = extract_messages(payload) if payload is not None else []
             if account_id and fan_id and messages:
                 self.remember_messages(account_id, fan_id, messages)
-                safe_log(f"cached getMessages count={len(self.cached_history(account_id, fan_id))}")
+                self._mark_fetched(account_id, fan_id)
+                history = self.cached_history(account_id, fan_id)
+                safe_log(
+                    f"cached getMessages count={len(history)} "
+                    f"{history_role_summary(history, account_id, fan_id)}"
+                )
         except Exception as exc:
             safe_log(f"getMessages cache skipped: {type(exc).__name__}")
 
@@ -1206,9 +1357,18 @@ class OFManagerLocalAI:
             messages = extract_messages(payload) if payload is not None else []
             if not messages:
                 _, _, messages = extract_live_event(payload)
+            outgoing = source in {"sendMessage", "recordOutgoing"}
+            messages = [
+                normalize_message(item, account_id, fan_id, outgoing=outgoing)
+                for item in messages
+            ]
             if account_id and fan_id and messages:
                 self.remember_messages(account_id, fan_id, messages)
-                safe_log(f"cached {source} count={len(self.cached_history(account_id, fan_id))}")
+                history = self.cached_history(account_id, fan_id)
+                safe_log(
+                    f"cached {source} count={len(history)} "
+                    f"{history_role_summary(history, account_id, fan_id)}"
+                )
         except Exception as exc:
             safe_log(f"{source} cache skipped: {type(exc).__name__}")
 

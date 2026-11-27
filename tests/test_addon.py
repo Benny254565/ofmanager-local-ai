@@ -432,6 +432,7 @@ class HistoryRefreshTests(unittest.TestCase):
         def boom(*_args, **_kwargs):
             raise RuntimeError("OFManager HTTP 401")
 
+        ai.chat_fetched_at.clear()
         addon.fetch_latest_messages = boom
         try:
             fallback = ai.resolve_history(ACCOUNT_ID, FAN_ID, auth_headers={"Cookie": "ofm=test"})
@@ -442,6 +443,7 @@ class HistoryRefreshTests(unittest.TestCase):
         def empty(*_args, **_kwargs):
             return []
 
+        ai.chat_fetched_at.clear()
         addon.fetch_latest_messages = empty
         try:
             still = ai.resolve_history(ACCOUNT_ID, FAN_ID, auth_headers={"Authorization": "Bearer secret"})
@@ -544,6 +546,8 @@ class HistoryRefreshTests(unittest.TestCase):
                 "Cookie": "session=super-secret",
                 "Authorization": "Bearer hidden-token",
                 "User-Agent": "OFManager",
+                "X-Electron-Origin": "https://svc.ofmanager.com",
+                "X-App-Version": "0.4.326",
             })
 
         class FakeFlow:
@@ -552,6 +556,8 @@ class HistoryRefreshTests(unittest.TestCase):
         headers = addon.forwarded_svc_headers(FakeFlow())
         self.assertEqual(headers["Cookie"], "session=super-secret")
         self.assertEqual(headers["Authorization"], "Bearer hidden-token")
+        self.assertEqual(headers["X-Electron-Origin"], "https://svc.ofmanager.com")
+        self.assertEqual(headers["Accept-Encoding"], "identity")
         self.assertEqual(headers[addon.REFRESH_HEADER], "1")
         # Guardrail: status log lines must not include the copied secrets.
         message = "compose refresh ok count=10 source=fresh"
@@ -593,6 +599,116 @@ class HistoryRefreshTests(unittest.TestCase):
         self.assertIn("Cookie", seen[1][1])
         # The getter sees headers, but function return/logs are message-id only here.
 
+
+
+
+    def test_message_role_handles_of_ids_and_flat_user_fields(self):
+        account_uuid = "acct-uuid-not-an-of-id"
+        fan_of_id = "2002"
+        creator_of_id = "9001"
+        fan_msg = {"id": 11, "createdAt": 1732723200000, "text": "hey", "fromUser": {"id": 2002}}
+        # Creator message with no toUser — previously fell back to "user".
+        creator_msg = {"id": 12, "createdAt": 1732723201000, "text": "hello", "fromUser": {"id": 9001}}
+        self.assertEqual(addon.message_role(fan_msg, account_uuid, fan_of_id), "user")
+        self.assertEqual(addon.message_role(creator_msg, account_uuid, fan_of_id), "assistant")
+        # Live/optimistic events use fromUserId / toUserId instead of nested objects.
+        flat_fan = {"id": 13, "createdAt": "2026-11-27T19:00:00.000Z", "text": "yo", "fromUserId": 2002, "toUserId": 9001}
+        flat_creator = {"id": 14, "createdAt": "2026-11-27T19:00:01.000Z", "text": "hey you", "fromUserId": 9001, "toUserId": 2002}
+        self.assertEqual(addon.message_role(flat_fan, account_uuid, fan_of_id), "user")
+        self.assertEqual(addon.message_role(flat_creator, account_uuid, fan_of_id), "assistant")
+        # accountId may itself be the creator's OnlyFans id (as OFManager uses).
+        self.assertEqual(addon.message_role(creator_msg, creator_of_id, fan_of_id), "assistant")
+
+    def test_sort_numeric_created_at_newest_trim(self):
+        messages = [
+            {"id": 1, "createdAt": 1732723200000, "text": "oldest"},
+            {"id": 4, "createdAt": 1732723203000, "text": "newest"},
+            {"id": 2, "createdAt": 1732723201000, "text": "mid-a"},
+            {"id": 3, "createdAt": 1732723202000, "text": "mid-b"},
+        ]
+        # Input is newest-first, as getMessages returns it.
+        newest_first = list(reversed(messages[:3] + [messages[3]]))
+        ordered = addon.sort_and_trim_messages(newest_first, 3)
+        self.assertEqual([item["id"] for item in ordered], [2, 3, 4])
+        self.assertEqual(ordered[-1]["text"], "newest")
+
+    def test_outgoing_send_without_from_user_is_assistant(self):
+        ai = addon.OFManagerLocalAI()
+        request_body = {"json": {"accountId": ACCOUNT_ID, "recipientId": int(FAN_ID), "text": "on my way"}}
+        # sendMessage sometimes returns the new message without fromUser/toUser.
+        response_body = {
+            "result": {
+                "data": {
+                    "json": {
+                        "id": 55,
+                        "createdAt": 1732723299000,
+                        "text": "on my way",
+                    }
+                }
+            }
+        }
+
+        class FakeMsg:
+            def __init__(self, payload):
+                self._text = json.dumps(payload)
+
+            def get_text(self):
+                return self._text
+
+        class FakeFlow:
+            def __init__(self):
+                self.request = FakeMsg(request_body)
+                self.response = FakeMsg(response_body)
+                self.response.status_code = 200
+
+        ai._cache_mutation_messages(FakeFlow(), source="sendMessage")
+        history = ai.cached_history(ACCOUNT_ID, FAN_ID)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(addon.message_role(history[0], ACCOUNT_ID, FAN_ID), "assistant")
+        self.assertEqual(history[0]["fromUser"]["id"], ACCOUNT_ID)
+
+    def test_recent_getmessages_skips_side_fetch(self):
+        ai = addon.OFManagerLocalAI()
+        ai.remember_messages(ACCOUNT_ID, FAN_ID, addon.extract_messages(SAMPLE_GET_MESSAGES))
+        ai._mark_fetched(ACCOUNT_ID, FAN_ID)
+        calls = {"n": 0}
+
+        def must_not_run(*_args, **_kwargs):
+            calls["n"] += 1
+            raise AssertionError("should use the just-fetched cache")
+
+        original = addon.fetch_latest_messages
+        addon.fetch_latest_messages = must_not_run
+        try:
+            history = ai.resolve_history(ACCOUNT_ID, FAN_ID, auth_headers={"Cookie": "ofm=test"})
+        finally:
+            addon.fetch_latest_messages = original
+        self.assertEqual(calls["n"], 0)
+        self.assertEqual(str(history[-1]["id"]), "m3")
+
+    def test_safe_error_message_includes_status_not_secrets(self):
+        err = RuntimeError("OFManager HTTP 429")
+        text = addon.safe_error_message(err)
+        self.assertIn("RuntimeError", text)
+        self.assertIn("429", text)
+        hidden = addon.safe_error_message(RuntimeError("cookie=session=super-secret Authorization=Bearer hidden-token"))
+        self.assertNotIn("super-secret", hidden)
+        self.assertNotIn("hidden-token", hidden)
+
+    def test_decode_gzip_body(self):
+        payload = json.dumps({"ok": True}).encode("utf-8")
+        compressed = addon.gzip.compress(payload)
+        raw, enc = addon._decode_http_body(compressed, "gzip")
+        self.assertEqual(enc, "gzip")
+        self.assertEqual(json.loads(raw.decode("utf-8")), {"ok": True})
+        # Magic-byte detection when the header is missing.
+        raw2, enc2 = addon._decode_http_body(compressed, "identity")
+        self.assertEqual(enc2, "gzip")
+        self.assertEqual(json.loads(raw2.decode("utf-8")), {"ok": True})
+        with self.assertRaises(RuntimeError) as raised:
+            addon._decode_http_body(b"not-json-and-not-gzip", "br")
+        self.assertIn("encoding=br", str(raised.exception))
+        self.assertNotIn("not-json-and-not-gzip", str(raised.exception))
 
 
 
