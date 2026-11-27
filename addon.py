@@ -1,0 +1,911 @@
+"""mitmproxy addon: cache OFManager chat history and route AI compose to LM Studio."""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    from mitmproxy import http
+except ImportError:  # unit tests run without mitmproxy installed
+    http = None  # type: ignore[assignment]
+
+
+def data_dir() -> Path:
+    """Project folder in dev; %APPDATA%\\OFManagerLocalAI (or portable exe dir) when packaged."""
+    env = os.environ.get("OFM_LOCAL_AI_HOME")
+    if env:
+        path = Path(env)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    return Path(__file__).resolve().parent
+
+
+def config_path() -> Path:
+    return data_dir() / "config.json"
+
+
+def log_path() -> Path:
+    return data_dir() / "proxy.log"
+
+
+ROOT = data_dir()
+CONFIG_PATH = ROOT / "config.json"
+LOG_PATH = ROOT / "proxy.log"
+
+COMPOSE_PATH = "/trpc/v2.analyst.compose"
+GET_MESSAGES_PATH = "/trpc/v2.messaging.chat.getMessages"
+SVC_HOST = "svc.ofmanager.com"
+
+REFUSAL_PATTERNS = (
+    "i can't help",
+    "i cannot help",
+    "i'm not able to",
+    "i am not able to",
+    "i won't be able",
+    "against my guidelines",
+    "against my programming",
+    "as an ai",
+    "i cannot assist",
+    "i can't assist",
+    "i must refuse",
+    "i'm unable to",
+    "i am unable to",
+    "cannot generate",
+    "can't generate",
+    "i cannot write",
+    "i can't write that",
+    "content policy",
+    "won't write sexual",
+    "cannot roleplay",
+    "i can't roleplay",
+    "not able to continue",
+    "i'm sorry, but i can't",
+    "i am sorry, but i can't",
+)
+
+THINK_BLOCK_RE = re.compile(
+    r"<\s*(think(?:ing)?|thought)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+THINK_OPEN_RE = re.compile(
+    r"<\s*(think(?:ing)?|thought)\b[^>]*>.*$",
+    re.IGNORECASE | re.DOTALL,
+)
+STRAY_THINK_TAG_RE = re.compile(
+    r"<\s*/?\s*(think(?:ing)?|thought)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+HTML_P_BREAK_RE = re.compile(r"</p>\s*<p\b[^>]*>", re.IGNORECASE)
+HTML_BLOCK_CLOSE_RE = re.compile(r"</(?:p|div|li|h[1-6]|tr|blockquote|section)>", re.IGNORECASE)
+HTML_BLOCK_OPEN_RE = re.compile(r"<(?:p|div|li|h[1-6]|tr|blockquote|section)\b[^>]*>", re.IGNORECASE)
+HTML_TAG_RE = re.compile(r"</?\s*[a-zA-Z][^>]*>")
+NEXT_REPLY_CUE = (
+    "Write your next chat message now as a single ready-to-send reply. "
+    "Plain text only, no HTML tags."
+)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def safe_log(message: str) -> None:
+    """Append a status line. Never include tokens, cookies, or chat text."""
+    line = f"[{utc_now()}] {message}"
+    try:
+        with log_path().open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+    print(f"[ofmanager-local-ai] {message}")
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+LOCAL_LM_STUDIO_URL = "http://127.0.0.1:1234/v1"
+LOCAL_SERVER_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def normalize_server_url(raw: str) -> str:
+    """Accept a typed address and return a canonical OpenAI-compat base (.../v1)."""
+    text = (raw or "").strip().strip("\"'")
+    if not text:
+        raise ValueError("Enter a server address, for example 192.168.1.50:1234")
+    if "://" not in text:
+        text = "http://" + text
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("Server address must be an http:// or https:// URL")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("Couldn't find a hostname in that address")
+    port = parsed.port
+    if port is None and parsed.scheme == "http":
+        port = 1234
+    netloc = f"{host}:{port}" if port else host
+    return f"{parsed.scheme}://{netloc}/v1"
+
+
+def display_server_url(url: str) -> str:
+    text = (url or "").strip().rstrip("/")
+    if text.endswith("/v1"):
+        text = text[:-3].rstrip("/")
+    return text or url
+
+
+def is_local_server_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(normalize_server_url(url) if "://" not in (url or "") else url)
+    except ValueError:
+        parsed = urllib.parse.urlparse(url or "")
+    return (parsed.hostname or "").lower() in LOCAL_SERVER_HOSTS
+
+
+def active_lm_studio_url(config: dict[str, Any] | None) -> str:
+    config = config or {}
+    mode = str(config.get("server_mode") or "local").strip().lower()
+    if mode == "remote":
+        raw = str(config.get("remote_server_url") or "").strip()
+        if raw:
+            return normalize_server_url(raw)
+    return LOCAL_LM_STUDIO_URL
+
+
+def load_config(path: Path | None = None) -> dict[str, Any]:
+    path = path or config_path()
+    defaults = {
+        "mode": "fallback",
+        "server_mode": "local",
+        "remote_server_url": "",
+        "lm_studio_url": LOCAL_LM_STUDIO_URL,
+        "api_key": "",
+        "cf_access_client_id": "",
+        "cf_access_client_secret": "",
+        "api_headers": {},
+        "model": "auto",
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 64,
+        "min_p": 0.05,
+        "repeat_penalty": 1.1,
+        "max_tokens": 220,
+        "timeout_seconds": 90,
+        "max_history": 40,
+        "system_prompt": "You are a creator chatting with a fan in a private message thread. Write short, playful, natural chat replies in the first person.",
+    }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            defaults.update(data)
+    except (OSError, json.JSONDecodeError):
+        pass
+    mode = str(defaults.get("mode") or "fallback").strip().lower()
+    defaults["mode"] = "always" if mode == "always" else "fallback"
+    server_mode = str(defaults.get("server_mode") or "local").strip().lower()
+    defaults["server_mode"] = "remote" if server_mode == "remote" else "local"
+    remote = str(defaults.get("remote_server_url") or "").strip()
+    if remote:
+        try:
+            defaults["remote_server_url"] = normalize_server_url(remote)
+        except ValueError:
+            defaults["remote_server_url"] = remote
+    try:
+        defaults["lm_studio_url"] = active_lm_studio_url(defaults)
+    except ValueError:
+        defaults["lm_studio_url"] = LOCAL_LM_STUDIO_URL
+    return defaults
+
+
+def extract_trpc_payload(data: Any) -> dict[str, Any]:
+    """Unwrap tRPC {json: {...}} wrappers and batch envelopes."""
+    if isinstance(data, list) and data:
+        return extract_trpc_payload(data[0])
+    if not isinstance(data, dict):
+        return {}
+    if "json" in data and isinstance(data["json"], dict):
+        inner = data["json"]
+        interesting = ("accountId", "fanId", "recipientId", "instruction", "selling", "messages", "suggestions")
+        if any(key in inner for key in interesting):
+            return inner
+        nested = extract_trpc_payload(inner)
+        return nested or inner
+    if "0" in data:
+        return extract_trpc_payload(data["0"])
+    return data
+
+
+def parse_trpc_input(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    text = raw.strip()
+    if not text:
+        return {}
+    candidates = [text, urllib.parse.unquote(text)]
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        payload = extract_trpc_payload(parsed)
+        if payload:
+            return payload
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def unwrap_trpc_data(payload: Any) -> dict[str, Any]:
+    """Return the inner data object from a tRPC success or error envelope."""
+    if not isinstance(payload, dict):
+        return {}
+    if "error" in payload and isinstance(payload["error"], dict):
+        error = payload["error"]
+        if isinstance(error.get("json"), dict):
+            return {"error": error["json"]}
+        return {"error": error}
+    if "result" in payload and isinstance(payload["result"], dict):
+        data = payload["result"].get("data", payload["result"])
+        if isinstance(data, dict) and "json" in data:
+            data = data["json"]
+        return data if isinstance(data, dict) else {}
+    if "json" in payload and isinstance(payload["json"], dict):
+        return payload["json"]
+    return payload
+
+
+def cache_key(account_id: Any, fan_id: Any) -> str | None:
+    account = "" if account_id is None else str(account_id).strip()
+    fan = "" if fan_id is None else str(fan_id).strip()
+    if not account or not fan:
+        return None
+    return f"{account}:{fan}"
+
+
+def input_ids(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    account_id = payload.get("accountId")
+    fan_id = payload.get("fanId", payload.get("recipientId"))
+    key = cache_key(account_id, fan_id)
+    if not key:
+        return None, None
+    account, fan = key.split(":", 1)
+    return account, fan
+
+
+def extract_messages(payload: Any) -> list[dict[str, Any]]:
+    data = unwrap_trpc_data(payload) if isinstance(payload, dict) and ("result" in payload or "json" in payload) else payload
+    if not isinstance(data, dict):
+        # A bare unwrapped page might already be the dict we want.
+        if isinstance(payload, dict):
+            data = payload
+        else:
+            return []
+    messages: list[dict[str, Any]] = []
+    if isinstance(data.get("messages"), list):
+        messages.extend(item for item in data["messages"] if isinstance(item, dict))
+    pages = data.get("pages")
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, dict) and isinstance(page.get("messages"), list):
+                messages.extend(item for item in page["messages"] if isinstance(item, dict))
+    return messages
+
+
+def _ids_match(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return False
+    return str(left).strip() == str(right).strip()
+
+
+def message_role(message: dict[str, Any], account_id: str | None, fan_id: str | None) -> str:
+    """Return 'assistant' for creator messages and 'user' for the fan."""
+    from_user = message.get("fromUser") if isinstance(message.get("fromUser"), dict) else {}
+    to_user = message.get("toUser") if isinstance(message.get("toUser"), dict) else {}
+    from_id = from_user.get("id")
+    to_id = to_user.get("id")
+    if fan_id and _ids_match(from_id, fan_id):
+        return "user"
+    if fan_id and _ids_match(to_id, fan_id):
+        return "assistant"
+    if account_id and _ids_match(from_id, account_id):
+        return "assistant"
+    if account_id and _ids_match(to_id, account_id):
+        return "user"
+    return "user"
+
+
+def strip_html_text(text: str) -> str:
+    """Turn OFManager HTML chat text into plain text for the model."""
+    if not text:
+        return ""
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
+    out = HTML_BR_RE.sub("\n", out)
+    out = HTML_P_BREAK_RE.sub("\n", out)
+    out = HTML_BLOCK_CLOSE_RE.sub("\n", out)
+    out = HTML_BLOCK_OPEN_RE.sub("", out)
+    out = HTML_TAG_RE.sub("", out)
+    out = html.unescape(out)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in out.split("\n")]
+    compact: list[str] = []
+    for line in lines:
+        if line or (compact and compact[-1]):
+            compact.append(line)
+    while compact and not compact[-1]:
+        compact.pop()
+    return "\n".join(compact).strip()
+
+
+def message_text(message: dict[str, Any]) -> str:
+    text = strip_html_text(str(message.get("text") or ""))
+    if text:
+        return text
+    price = message.get("price")
+    try:
+        priced = isinstance(price, (int, float)) and price > 0
+    except TypeError:
+        priced = False
+    media = message.get("media")
+    has_media = isinstance(media, list) and len(media) > 0
+    if priced and has_media:
+        return "[sent a paid message with media]"
+    if priced:
+        return "[sent a paid message]"
+    if has_media:
+        return "[sent media]"
+    return ""
+
+
+def sort_and_trim_messages(messages: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    def sort_key(item: dict[str, Any]) -> tuple[str, str]:
+        return (str(item.get("createdAt") or ""), str(item.get("id") or ""))
+
+    unique: dict[str, dict[str, Any]] = {}
+    anonymous = 0
+    for item in messages:
+        mid = item.get("id")
+        if mid is None or mid == "":
+            anonymous += 1
+            key = f"anon-{anonymous}-{item.get('createdAt')}"
+        else:
+            key = str(mid)
+        unique[key] = item
+    ordered = sorted(unique.values(), key=sort_key)
+    if limit > 0:
+        ordered = ordered[-limit:]
+    return ordered
+
+
+def format_compose_response(
+    text: str,
+    model: str | None,
+    latency_ms: int,
+    why: str = "Local LM Studio",
+) -> dict[str, Any]:
+    body = {
+        "suggestions": [
+            {
+                "text": text,
+                "why": why,
+                "priceCents": None,
+            }
+        ],
+        "model": model,
+        "latencyMs": int(latency_ms),
+        "reason": None,
+        "context": None,
+        "mode": None,
+        "status": "ok",
+        "draftId": None,
+    }
+    return {"result": {"data": {"json": body}}}
+
+
+def suggestion_texts(payload: Any) -> list[str]:
+    data = unwrap_trpc_data(payload)
+    suggestions = data.get("suggestions") if isinstance(data, dict) else None
+    if not isinstance(suggestions, list):
+        return []
+    texts: list[str] = []
+    for item in suggestions:
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if text:
+                texts.append(text)
+        elif isinstance(item, str) and item.strip():
+            texts.append(item.strip())
+    return texts
+
+
+def is_refusal_text(text: str) -> bool:
+    lowered = text.lower().strip()
+    if not lowered:
+        return True
+    return any(pattern in lowered for pattern in REFUSAL_PATTERNS)
+
+
+def should_use_fallback(status_code: int, payload: Any) -> bool:
+    if status_code != 200:
+        return True
+    if not isinstance(payload, dict):
+        return True
+    if payload.get("error"):
+        return True
+    data = unwrap_trpc_data(payload)
+    if isinstance(data, dict) and data.get("error"):
+        return True
+    texts = suggestion_texts(payload)
+    if not texts:
+        return True
+    return all(is_refusal_text(text) for text in texts)
+
+
+def clean_reply(text: str) -> str:
+    cleaned = THINK_BLOCK_RE.sub("", text or "")
+    cleaned = THINK_OPEN_RE.sub("", cleaned)
+    cleaned = STRAY_THINK_TAG_RE.sub("", cleaned)
+    cleaned = strip_html_text(cleaned)
+    cleaned = cleaned.replace("```", "").strip()
+    if cleaned.startswith(("\"", "'", "“")) and cleaned.endswith(("\"", "'", "”")) and len(cleaned) > 1:
+        cleaned = cleaned[1:-1].strip()
+    for prefix in ("Assistant:", "AI:", "Creator:"):
+        if cleaned.lower().startswith(prefix.lower()):
+            cleaned = cleaned[len(prefix):].strip()
+    lines = [line.rstrip() for line in cleaned.splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    # Keep a short chat-style reply; drop trailing option lists if the model rambles.
+    compact: list[str] = []
+    for line in lines:
+        if re.match(r"^\s*(\d+[\).:-]|option\s*\d+)", line, re.IGNORECASE) and compact:
+            break
+        compact.append(line)
+        if len("\n".join(compact)) > 500:
+            break
+    return "\n".join(compact).strip()
+
+
+def merge_consecutive_turns(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    merged: list[dict[str, str]] = []
+    for item in messages:
+        role = item.get("role") or "user"
+        content = item.get("content") or ""
+        if not content:
+            continue
+        if merged and merged[-1]["role"] == role:
+            merged[-1]["content"] = (merged[-1]["content"] + "\n" + content).strip()
+        else:
+            merged.append({"role": role, "content": content})
+    return merged
+
+
+def build_chat_payload(
+    history: list[dict[str, Any]],
+    account_id: str | None,
+    fan_id: str | None,
+    system_prompt: str,
+    instruction: str | None = None,
+    selling: bool = False,
+    avoid_replies: list[str] | None = None,
+) -> list[dict[str, str]]:
+    messages = [{"role": "system", "content": system_prompt}]
+    for item in history:
+        content = message_text(item)
+        if not content:
+            continue
+        messages.append(
+            {
+                "role": message_role(item, account_id, fan_id),
+                "content": content,
+            }
+        )
+    extras: list[str] = []
+    if instruction and instruction.strip():
+        extras.append(f"Manager instruction: {instruction.strip()}")
+    if selling:
+        extras.append(
+            "The manager wants this reply to gently steer towards a paid message or tip, without being pushy."
+        )
+    if extras:
+        messages.append({"role": "system", "content": "\n".join(extras)})
+    if len(messages) == 1:
+        messages.append(
+            {
+                "role": "user",
+                "content": "No recent chat history was available. Write a short, warm, in-character greeting. Plain text only, no HTML tags.",
+            }
+        )
+    messages = merge_consecutive_turns(messages)
+    # If the last cached turn is already from the creator, a regenerate/refresh would
+    # otherwise end on an assistant message and Gemma often returns only EOS.
+    cue = NEXT_REPLY_CUE
+    avoided = [strip_html_text(item) for item in (avoid_replies or []) if item and item.strip()]
+    avoided = [item for item in avoided if item][-3:]
+    if avoided:
+        cue += " Give a different reply than before, not a rephrase of the previous draft."
+    if not messages or messages[-1]["role"] != "user" or avoided:
+        if messages and messages[-1]["role"] == "user" and avoided:
+            messages[-1]["content"] = (messages[-1]["content"] + "\n" + cue).strip()
+        else:
+            messages.append({"role": "user", "content": cue})
+    return messages
+
+
+def request_headers(config: dict[str, Any] | None = None) -> dict[str, str]:
+    """Headers for the OpenAI-compatible server, including optional Bearer / Cloudflare Access."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    config = config or {}
+    extra = config.get("api_headers")
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            name = str(key or "").strip()
+            if name and value not in (None, ""):
+                headers[name] = str(value)
+    token = str(config.get("api_key") or config.get("bearer_token") or "").strip()
+    if token and not any(k.lower() == "authorization" for k in headers):
+        headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+    cf_id = str(config.get("cf_access_client_id") or "").strip()
+    cf_secret = str(config.get("cf_access_client_secret") or "").strip()
+    if cf_id:
+        headers["CF-Access-Client-Id"] = cf_id
+    if cf_secret:
+        headers["CF-Access-Client-Secret"] = cf_secret
+    return headers
+
+
+def http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 30,
+    headers: dict[str, str] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method="GET" if payload is None else "POST")
+    merged = request_headers(config)
+    if headers:
+        merged.update(headers)
+    for key, value in merged.items():
+        request.add_header(key, value)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        detail = body.strip().replace("\n", " ")[:180]
+        raise RuntimeError(f"LM Studio HTTP {exc.code}" + (f": {detail}" if detail else "")) from exc
+    if not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("LM Studio returned a non-object JSON payload")
+    return parsed
+
+
+def lm_studio_base_url(config: dict[str, Any] | None) -> str:
+    config = config or {}
+    try:
+        url = active_lm_studio_url(config)
+    except ValueError:
+        url = str(config.get("lm_studio_url") or LOCAL_LM_STUDIO_URL)
+    return url.rstrip("/")
+
+
+def resolve_model(config: dict[str, Any]) -> str:
+    configured = str(config.get("model") or "auto").strip()
+    base = lm_studio_base_url(config)
+    timeout = float(config.get("timeout_seconds") or 30)
+    if configured and configured.lower() != "auto":
+        return configured
+    # Prefer a currently loaded model (OpenAI /v1/models lists the whole catalog).
+    api_root = base[:-3] if base.endswith("/v1") else base.rsplit("/", 1)[0]
+    try:
+        native = http_json(f"{api_root}/api/v0/models", timeout=min(timeout, 10), config=config)
+        models = native.get("data")
+        if isinstance(models, list):
+            for item in models:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                if str(item.get("state") or "").lower() == "loaded" and str(item.get("type") or "") != "embedding":
+                    return str(item["id"])
+    except Exception:
+        pass
+    payload = http_json(f"{base}/models", timeout=min(timeout, 10), config=config)
+    models = payload.get("data")
+    if isinstance(models, list):
+        for item in models:
+            if isinstance(item, dict) and item.get("id"):
+                return str(item["id"])
+    raise RuntimeError("LM Studio has no model loaded")
+
+
+def _completion_payload(config: dict[str, Any], model: str, messages: list[dict[str, str]], seed: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(config.get("temperature") or 0.7),
+        "top_p": float(config.get("top_p") or 0.9),
+        "max_tokens": int(config.get("max_tokens") or 220),
+        "stream": False,
+        "seed": seed,
+        # LM Studio /v1/chat/completions: reasoning_effort "none" is the accepted
+        # wire value that actually disables thinking. "off" is not valid here.
+        "reasoning_effort": "none",
+        "think": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    if config.get("top_k") is not None:
+        payload["top_k"] = int(config["top_k"])
+    if config.get("min_p") is not None:
+        payload["min_p"] = float(config["min_p"])
+    if config.get("repeat_penalty") is not None:
+        payload["repeat_penalty"] = float(config["repeat_penalty"])
+    return payload
+
+
+def _content_from_completion(response: dict[str, Any]) -> tuple[str, str, int, str | None]:
+    choices = response.get("choices") if isinstance(response, dict) else None
+    text = ""
+    finish = None
+    completion_tokens = 0
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        finish = choices[0].get("finish_reason")
+        message = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        # Never use reasoning_content: that is the thought block.
+        text = str((message or {}).get("content") or "")
+    usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+    try:
+        completion_tokens = int((usage or {}).get("completion_tokens") or 0)
+    except (TypeError, ValueError):
+        completion_tokens = 0
+    return text, str(finish) if finish is not None else "", completion_tokens, None
+
+
+def call_lm_studio(config: dict[str, Any], messages: list[dict[str, str]]) -> tuple[str, str, int]:
+    base = lm_studio_base_url(config)
+    timeout = float(config.get("timeout_seconds") or 90)
+    model = resolve_model(config)
+    started = time.perf_counter()
+    last_error = "LM Studio returned an empty reply"
+    used_model = model
+    for attempt in range(2):
+        seed = random.randint(1, 2_147_483_647)
+        attempt_messages = list(messages)
+        if attempt == 1:
+            cue = NEXT_REPLY_CUE + " This is a retry — output the reply text only."
+            if attempt_messages and attempt_messages[-1]["role"] == "user":
+                if NEXT_REPLY_CUE in attempt_messages[-1]["content"]:
+                    attempt_messages[-1] = {"role": "user", "content": cue}
+                else:
+                    attempt_messages.append({"role": "user", "content": cue})
+            else:
+                attempt_messages.append({"role": "user", "content": cue})
+        payload = _completion_payload(config, model, attempt_messages, seed)
+        try:
+            response = http_json(f"{base}/chat/completions", payload, timeout=timeout, config=config)
+        except Exception as exc:
+            last_error = str(exc) or type(exc).__name__
+            safe_log(f"LM Studio request failed attempt={attempt + 1}: {type(exc).__name__}: {last_error[:180]}")
+            continue
+        used_model = str(response.get("model") or model)
+        text, finish, completion_tokens, _ = _content_from_completion(response)
+        cleaned = clean_reply(text)
+        if cleaned:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            if attempt:
+                safe_log(f"LM Studio retry ok finish={finish or 'n/a'} completion_tokens={completion_tokens}")
+            return cleaned, used_model, latency_ms
+        last_error = f"empty reply finish={finish or 'n/a'} completion_tokens={completion_tokens}"
+        safe_log(f"LM Studio {last_error} attempt={attempt + 1}")
+    raise RuntimeError(last_error)
+
+
+def read_json_text(raw: str | None) -> Any | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+class OFManagerLocalAI:
+    def __init__(self) -> None:
+        self.chats: dict[str, list[dict[str, Any]]] = {}
+        self.recent_drafts: dict[str, list[str]] = {}
+        self._config: dict[str, Any] = load_config()
+        self._config_mtime: float | None = None
+        self.reload_config(force=True)
+        safe_log("addon loaded")
+
+    def reload_config(self, force: bool = False) -> dict[str, Any]:
+        try:
+            mtime = config_path().stat().st_mtime
+        except OSError:
+            mtime = None
+        if force or mtime != self._config_mtime:
+            self._config = load_config()
+            self._config_mtime = mtime
+        return self._config
+
+    def remember_messages(self, account_id: str, fan_id: str, messages: list[dict[str, Any]]) -> None:
+        key = cache_key(account_id, fan_id)
+        if not key:
+            return
+        existing = self.chats.get(key, [])
+        merged = sort_and_trim_messages(existing + messages, int(self.reload_config().get("max_history") or 40))
+        self.chats[key] = merged
+
+    def cached_history(self, account_id: str, fan_id: str) -> list[dict[str, Any]]:
+        key = cache_key(account_id, fan_id)
+        return list(self.chats.get(key, [])) if key else []
+
+    def generate_reply(
+        self,
+        account_id: str,
+        fan_id: str,
+        instruction: str | None,
+        selling: bool,
+    ) -> dict[str, Any]:
+        config = self.reload_config()
+        history = self.cached_history(account_id, fan_id)
+        key = cache_key(account_id, fan_id)
+        avoid = list(self.recent_drafts.get(key, [])) if key else []
+        messages = build_chat_payload(
+            history,
+            account_id,
+            fan_id,
+            str(config.get("system_prompt") or ""),
+            instruction,
+            selling,
+            avoid_replies=avoid,
+        )
+        text, model, latency_ms = call_lm_studio(config, messages)
+        if key and text:
+            drafts = [item for item in avoid if item != text]
+            drafts.append(text)
+            self.recent_drafts[key] = drafts[-5:]
+        safe_log(
+            f"LM Studio reply ok model_loaded={bool(model)} latency_ms={latency_ms} "
+            f"history={len(history)} last_role={messages[-1]['role'] if messages else 'n/a'}"
+        )
+        return format_compose_response(text, model, latency_ms)
+
+    def request(self, flow: Any) -> None:
+        if http is None or not _is_svc(flow):
+            return
+        path = flow.request.path.split("?", 1)[0]
+        if path != COMPOSE_PATH or flow.request.method.upper() != "POST":
+            return
+        config = self.reload_config()
+        if config.get("mode") != "always":
+            return
+        try:
+            payload = read_json_text(flow.request.get_text()) or {}
+            data = extract_trpc_payload(payload) or unwrap_trpc_data(payload)
+            account_id, fan_id = input_ids(data)
+            if not account_id or not fan_id:
+                safe_log("compose always-mode skipped: missing ids")
+                return
+            body = self.generate_reply(
+                account_id,
+                fan_id,
+                data.get("instruction"),
+                bool(data.get("selling")),
+            )
+            flow.response = http.Response.make(
+                200,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+            safe_log("compose served locally (always mode)")
+        except Exception as exc:
+            detail = str(exc)[:200]
+            safe_log(f"compose always-mode failed: {type(exc).__name__}: {detail}")
+            lowered = detail.lower()
+            if any(token in lowered for token in ("10061", "refused", "unreachable", "timed out", "timeout", "failed to establish")):
+                user_text = "Local LM Studio isn't running or didn't return a reply. Start the server in LM Studio, load a model, then try again."
+            else:
+                user_text = "The local model didn't return a reply. Click the AI button again, or check that LM Studio still has a model loaded."
+            body = format_compose_response(
+                user_text,
+                "local-error",
+                0,
+                why="Local LM Studio unavailable",
+            )
+            flow.response = http.Response.make(
+                200,
+                json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+
+    def response(self, flow: Any) -> None:
+        if http is None or not _is_svc(flow) or flow.response is None:
+            return
+        path = flow.request.path.split("?", 1)[0]
+        if path == GET_MESSAGES_PATH and flow.request.method.upper() == "GET":
+            self._cache_get_messages(flow)
+            return
+        if path == COMPOSE_PATH and flow.request.method.upper() == "POST":
+            self._maybe_fallback_compose(flow)
+
+    def _cache_get_messages(self, flow: Any) -> None:
+        if flow.response.status_code != 200:
+            return
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(flow.request.url).query)
+            raw_input = query.get("input", [None])[0]
+            ids = parse_trpc_input(raw_input)
+            account_id, fan_id = input_ids(ids)
+            payload = read_json_text(flow.response.get_text())
+            messages = extract_messages(payload) if payload is not None else []
+            if account_id and fan_id and messages:
+                self.remember_messages(account_id, fan_id, messages)
+                safe_log(f"cached getMessages count={len(self.cached_history(account_id, fan_id))}")
+        except Exception as exc:
+            safe_log(f"getMessages cache skipped: {type(exc).__name__}")
+
+    def _maybe_fallback_compose(self, flow: Any) -> None:
+        config = self.reload_config()
+        if config.get("mode") == "always":
+            return
+        try:
+            raw = flow.response.get_text()
+            payload = read_json_text(raw)
+            remote_status = flow.response.status_code
+            if not should_use_fallback(remote_status, payload):
+                safe_log(f"compose kept remote status={remote_status}")
+                return
+            request_payload = read_json_text(flow.request.get_text()) or {}
+            data = extract_trpc_payload(request_payload) or unwrap_trpc_data(request_payload)
+            account_id, fan_id = input_ids(data)
+            if not account_id or not fan_id:
+                safe_log("compose fallback skipped: missing ids")
+                return
+            body = self.generate_reply(
+                account_id,
+                fan_id,
+                data.get("instruction"),
+                bool(data.get("selling")),
+            )
+            _set_json_response(flow, 200, body)
+            safe_log(f"compose replaced with LM Studio (remote status={remote_status})")
+        except Exception as exc:
+            safe_log(f"compose fallback failed: {type(exc).__name__}: {str(exc)[:200]}")
+
+
+def _is_svc(flow: Any) -> bool:
+    host = (flow.request.pretty_host or flow.request.host or "").lower()
+    return host == SVC_HOST or host.endswith("." + SVC_HOST)
+
+
+def _set_json_response(flow: Any, status_code: int, body: dict[str, Any]) -> None:
+    flow.response.status_code = status_code
+    flow.response.reason = "OK"
+    headers = flow.response.headers
+    headers["content-type"] = "application/json"
+    for name in ("content-encoding", "content-length", "transfer-encoding"):
+        if name in headers:
+            del headers[name]
+    flow.response.set_text(json.dumps(body, ensure_ascii=False))
+
+
+addons = [OFManagerLocalAI()]
