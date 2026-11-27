@@ -11,6 +11,7 @@ It does **not** change the Windows system proxy. Only OFManager is launched with
 - **Local PC** (`127.0.0.1:1234`) or **Remote Server** (`http://192.168.1.x:1234` or `https://your-tunnel.example.com`)
 - Optional Bearer token and Cloudflare Access client ID/secret for a protected tunnel
 - Chat history is stripped of HTML (`<p>`, `<br>`, entities) before it is sent to the model; replies are returned as plain text
+- Each AI compose click refreshes the latest chat messages from OFManager (with a short timeout, then falls back to the in-memory cache) so mid-conversation fan replies are not missed
 - Thinking/reasoning is disabled automatically; empty "refresh" replies are retried
 - Closing the app window turns the proxy off and relaunches OFManager normally (without the proxy). If the proxy is already off, OFManager is left as-is.
 - Packaged Windows app can run on another PC without Python on PATH

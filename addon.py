@@ -46,7 +46,25 @@ LOG_PATH = ROOT / "proxy.log"
 
 COMPOSE_PATH = "/trpc/v2.analyst.compose"
 GET_MESSAGES_PATH = "/trpc/v2.messaging.chat.getMessages"
+SEND_MESSAGE_PATH = "/trpc/v2.messaging.chat.sendMessage"
+RECORD_OUTGOING_PATH = "/trpc/v2.messaging.chat.recordOutgoingMessage"
 SVC_HOST = "svc.ofmanager.com"
+SVC_ORIGIN = "https://svc.ofmanager.com"
+GET_MESSAGES_TIMEOUT = 4.0
+REFRESH_HEADER = "X-OFM-Local-AI"
+FORWARD_HEADER_NAMES = (
+    "cookie",
+    "authorization",
+    "user-agent",
+    "origin",
+    "referer",
+    "accept",
+    "accept-language",
+    "trpc-accept",
+    "x-trpc-source",
+    "x-csrf-token",
+    "x-xsrf-token",
+)
 
 REFUSAL_PATTERNS = (
     "i can't help",
@@ -189,7 +207,7 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
         "max_tokens": 220,
         "timeout_seconds": 90,
         "max_history": 40,
-        "system_prompt": "You are a creator chatting with a fan in a private message thread. Write short, playful, natural chat replies in the first person.",
+        "system_prompt": "You are Layla Dai. Write short, flirty, natural chat replies in the first person.",
     }
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -290,7 +308,12 @@ def input_ids(payload: dict[str, Any]) -> tuple[str | None, str | None]:
 
 
 def extract_messages(payload: Any) -> list[dict[str, Any]]:
-    data = unwrap_trpc_data(payload) if isinstance(payload, dict) and ("result" in payload or "json" in payload) else payload
+    if isinstance(payload, list):
+        messages: list[dict[str, Any]] = []
+        for item in payload:
+            messages.extend(extract_messages(item))
+        return messages
+    data = unwrap_trpc_data(payload) if isinstance(payload, dict) and ("result" in payload or "json" in payload or "error" in payload) else payload
     if not isinstance(data, dict):
         # A bare unwrapped page might already be the dict we want.
         if isinstance(payload, dict):
@@ -305,7 +328,25 @@ def extract_messages(payload: Any) -> list[dict[str, Any]]:
         for page in pages:
             if isinstance(page, dict) and isinstance(page.get("messages"), list):
                 messages.extend(item for item in page["messages"] if isinstance(item, dict))
-    return messages
+    if not messages and isinstance(data.get("message"), dict):
+        messages.append(data["message"])
+    if not messages and is_message_like(data):
+        messages.append(normalize_message(data))
+    return [normalize_message(item) for item in messages]
+
+
+def is_message_like(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("id") is None and item.get("messageId") is None:
+        return False
+    return any(key in item for key in ("fromUser", "toUser", "text", "createdAt", "created_at", "timestamp", "media"))
+
+
+def normalize_message(item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("id") is None and item.get("messageId") is not None:
+        item = {**item, "id": item["messageId"]}
+    return item
 
 
 def _ids_match(left: Any, right: Any) -> bool:
@@ -315,7 +356,7 @@ def _ids_match(left: Any, right: Any) -> bool:
 
 
 def message_role(message: dict[str, Any], account_id: str | None, fan_id: str | None) -> str:
-    """Return 'assistant' for creator messages and 'user' for the fan."""
+    """Return 'assistant' for Layla/creator messages and 'user' for the fan."""
     from_user = message.get("fromUser") if isinstance(message.get("fromUser"), dict) else {}
     to_user = message.get("toUser") if isinstance(message.get("toUser"), dict) else {}
     from_id = from_user.get("id")
@@ -372,10 +413,70 @@ def message_text(message: dict[str, Any]) -> str:
     return ""
 
 
-def sort_and_trim_messages(messages: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    def sort_key(item: dict[str, Any]) -> tuple[str, str]:
-        return (str(item.get("createdAt") or ""), str(item.get("id") or ""))
+def _timestamp_ms(value: Any) -> float:
+    """Best-effort message time as milliseconds since epoch, for chronological sorting."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return _numeric_timestamp_ms(float(value))
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    try:
+        return _numeric_timestamp_ms(float(text))
+    except ValueError:
+        pass
+    iso = text
+    if iso.endswith("Z"):
+        iso = iso[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp() * 1000.0
 
+
+def _numeric_timestamp_ms(value: float) -> float:
+    if value > 1e12:
+        return value
+    if value > 1e9:
+        return value * 1000.0
+    return value
+
+
+def _id_sort_key(value: Any) -> tuple[int, int, str]:
+    if value is None or value == "":
+        return (2, 0, "")
+    text = str(value).strip()
+    try:
+        return (0, int(text), "")
+    except ValueError:
+        try:
+            return (0, int(float(text)), "")
+        except ValueError:
+            return (1, 0, text)
+
+
+def message_sort_key(item: dict[str, Any]) -> tuple[float, tuple[int, int, str]]:
+    created = item.get("createdAt", item.get("created_at", item.get("timestamp")))
+    return (_timestamp_ms(created), _id_sort_key(item.get("id")))
+
+
+def history_limit(config: dict[str, Any] | None = None) -> int:
+    raw = (config or {}).get("max_history", 40)
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        limit = 40
+    return max(1, limit)
+
+
+def sort_and_trim_messages(messages: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Deduplicate, sort oldest → newest, and keep the newest `limit` messages."""
     unique: dict[str, dict[str, Any]] = {}
     anonymous = 0
     for item in messages:
@@ -386,7 +487,7 @@ def sort_and_trim_messages(messages: list[dict[str, Any]], limit: int) -> list[d
         else:
             key = str(mid)
         unique[key] = item
-    ordered = sorted(unique.values(), key=sort_key)
+    ordered = sorted(unique.values(), key=message_sort_key)
     if limit > 0:
         ordered = ordered[-limit:]
     return ordered
@@ -464,7 +565,7 @@ def clean_reply(text: str) -> str:
     cleaned = cleaned.replace("```", "").strip()
     if cleaned.startswith(("\"", "'", "“")) and cleaned.endswith(("\"", "'", "”")) and len(cleaned) > 1:
         cleaned = cleaned[1:-1].strip()
-    for prefix in ("Assistant:", "AI:", "Creator:"):
+    for prefix in ("Layla:", "Layla Dai:", "Assistant:", "AI:"):
         if cleaned.lower().startswith(prefix.lower()):
             cleaned = cleaned[len(prefix):].strip()
     lines = [line.rstrip() for line in cleaned.splitlines()]
@@ -534,7 +635,7 @@ def build_chat_payload(
             }
         )
     messages = merge_consecutive_turns(messages)
-    # If the last cached turn is already from the creator, a regenerate/refresh would
+    # If the last cached turn is already from Layla, a regenerate/refresh would
     # otherwise end on an assistant message and Gemma often returns only EOS.
     cue = NEXT_REPLY_CUE
     avoided = [strip_html_text(item) for item in (avoid_replies or []) if item and item.strip()]
@@ -727,6 +828,178 @@ def read_json_text(raw: str | None) -> Any | None:
         return None
 
 
+
+def get_messages_input(account_id: str, fan_id: str, limit: int) -> dict[str, Any]:
+    recipient: Any = fan_id
+    try:
+        recipient = int(str(fan_id).strip())
+    except (TypeError, ValueError):
+        recipient = fan_id
+    return {
+        "accountId": account_id,
+        "recipientId": recipient,
+        "limit": max(1, int(limit)),
+        "preserveUnread": True,
+    }
+
+
+def get_messages_urls(account_id: str, fan_id: str, limit: int, base: str = SVC_ORIGIN) -> list[str]:
+    """tRPC URL shapes used by OFManager for v2.messaging.chat.getMessages."""
+    inner = get_messages_input(account_id, fan_id, limit)
+    simple = urllib.parse.quote(json.dumps({"json": inner}, separators=(",", ":")), safe="")
+    batch = urllib.parse.quote(json.dumps({"0": {"json": inner}}, separators=(",", ":")), safe="")
+    root = base.rstrip("/") + GET_MESSAGES_PATH
+    return [
+        f"{root}?input={simple}",
+        f"{root}?batch=1&input={batch}",
+    ]
+
+
+def forwarded_svc_headers(source: Any) -> dict[str, str]:
+    """Copy auth/session headers from a compose request. Never logs or writes them."""
+    headers: dict[str, str] = {}
+    raw = source
+    if raw is not None and not hasattr(raw, "get") and hasattr(raw, "request"):
+        raw = getattr(raw.request, "headers", None)
+    if raw is None:
+        return headers
+    getter = raw.get
+    canonical = {
+        "cookie": "Cookie",
+        "authorization": "Authorization",
+        "user-agent": "User-Agent",
+        "origin": "Origin",
+        "referer": "Referer",
+        "accept": "Accept",
+        "accept-language": "Accept-Language",
+        "trpc-accept": "trpc-accept",
+        "x-trpc-source": "x-trpc-source",
+        "x-csrf-token": "X-CSRF-Token",
+        "x-xsrf-token": "X-XSRF-TOKEN",
+    }
+    for name in FORWARD_HEADER_NAMES:
+        try:
+            value = getter(name)
+        except Exception:
+            value = None
+        if value:
+            headers[canonical.get(name, name)] = str(value)
+    headers["Accept"] = "application/json"
+    headers[REFRESH_HEADER] = "1"
+    return headers
+
+
+def svc_json_get(url: str, headers: dict[str, str] | None = None, timeout: float = GET_MESSAGES_TIMEOUT) -> Any:
+    """GET JSON from OFManager, bypassing any proxy env to avoid looping through ourselves."""
+    request = urllib.request.Request(url, method="GET")
+    for key, value in (headers or {}).items():
+        if not key or value is None:
+            continue
+        if key.lower() in {"content-length", "host", "accept-encoding"}:
+            continue
+        request.add_header(key, str(value))
+    if not request.has_header(REFRESH_HEADER):
+        request.add_header(REFRESH_HEADER, "1")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"OFManager HTTP {exc.code}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError("OFManager request timed out") from exc
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"OFManager request failed: {type(reason).__name__}") from exc
+    if not raw.strip():
+        return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("OFManager returned non-JSON") from exc
+
+
+def fetch_latest_messages(
+    account_id: str,
+    fan_id: str,
+    headers: dict[str, str] | None = None,
+    limit: int = 20,
+    timeout: float = GET_MESSAGES_TIMEOUT,
+    getter: Any = None,
+) -> list[dict[str, Any]]:
+    """Fetch the newest getMessages page using the compose request's auth headers."""
+    fetch = getter or svc_json_get
+    last_error: Exception | None = None
+    for url in get_messages_urls(account_id, fan_id, limit):
+        try:
+            payload = fetch(url, headers=headers, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 — fall through to the next URL shape
+            last_error = exc
+            continue
+        messages = extract_messages(payload)
+        if messages:
+            return messages
+    if last_error is not None:
+        raise last_error
+    return []
+
+
+def extract_live_event(payload: Any) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    """Best-effort account/fan ids + messages from a send/WS/sync payload."""
+    account_id, fan_id = _collect_ids(payload)
+    messages = _collect_live_messages(payload)
+    return account_id, fan_id, messages
+
+
+def _collect_ids(payload: Any) -> tuple[str | None, str | None]:
+    if isinstance(payload, list):
+        for item in payload:
+            account_id, fan_id = _collect_ids(item)
+            if account_id and fan_id:
+                return account_id, fan_id
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    data = extract_trpc_payload(payload) or unwrap_trpc_data(payload) or payload
+    if isinstance(data, dict):
+        account_id, fan_id = input_ids(data)
+        if account_id and fan_id:
+            return account_id, fan_id
+        # Some live events use fromUser/toUser plus accountId only.
+        account_id = data.get("accountId", payload.get("accountId") if isinstance(payload, dict) else None)
+        fan_id = data.get("fanId", data.get("recipientId", data.get("withUserId")))
+        key = cache_key(account_id, fan_id)
+        if key:
+            account, fan = key.split(":", 1)
+            return account, fan
+        for key_name in ("json", "result", "data", "payload", "message", "input"):
+            if key_name in data:
+                account_id, fan_id = _collect_ids(data[key_name])
+                if account_id and fan_id:
+                    return account_id, fan_id
+    return None, None
+
+
+def _collect_live_messages(payload: Any, depth: int = 0) -> list[dict[str, Any]]:
+    if depth > 6:
+        return []
+    found = extract_messages(payload)
+    if found:
+        return found
+    if isinstance(payload, list):
+        messages: list[dict[str, Any]] = []
+        for item in payload:
+            messages.extend(_collect_live_messages(item, depth + 1))
+        return messages
+    if not isinstance(payload, dict):
+        return []
+    messages = []
+    for key in ("json", "result", "data", "payload", "message", "messages", "items"):
+        if key in payload:
+            messages.extend(_collect_live_messages(payload[key], depth + 1))
+    return messages
+
+
 class OFManagerLocalAI:
     def __init__(self) -> None:
         self.chats: dict[str, list[dict[str, Any]]] = {}
@@ -751,12 +1024,42 @@ class OFManagerLocalAI:
         if not key:
             return
         existing = self.chats.get(key, [])
-        merged = sort_and_trim_messages(existing + messages, int(self.reload_config().get("max_history") or 40))
+        merged = sort_and_trim_messages(existing + messages, history_limit(self.reload_config()))
         self.chats[key] = merged
 
     def cached_history(self, account_id: str, fan_id: str) -> list[dict[str, Any]]:
         key = cache_key(account_id, fan_id)
-        return list(self.chats.get(key, [])) if key else []
+        if not key:
+            return []
+        return sort_and_trim_messages(list(self.chats.get(key, [])), history_limit(self.reload_config()))
+
+    def resolve_history(
+        self,
+        account_id: str,
+        fan_id: str,
+        auth_headers: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the newest trimmed history, refreshing from OFManager when auth headers are present."""
+        config = self.reload_config()
+        limit = history_limit(config)
+        if auth_headers:
+            try:
+                fetched = fetch_latest_messages(
+                    account_id,
+                    fan_id,
+                    headers=auth_headers,
+                    limit=max(limit, 20),
+                    timeout=GET_MESSAGES_TIMEOUT,
+                )
+                if fetched:
+                    self.remember_messages(account_id, fan_id, fetched)
+                    history = self.cached_history(account_id, fan_id)
+                    safe_log(f"compose refresh ok count={len(history)} source=fresh")
+                    return history
+                safe_log("compose refresh empty; using cache")
+            except Exception as exc:
+                safe_log(f"compose refresh failed: {type(exc).__name__}; using cache")
+        return self.cached_history(account_id, fan_id)
 
     def generate_reply(
         self,
@@ -764,9 +1067,10 @@ class OFManagerLocalAI:
         fan_id: str,
         instruction: str | None,
         selling: bool,
+        auth_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         config = self.reload_config()
-        history = self.cached_history(account_id, fan_id)
+        history = self.resolve_history(account_id, fan_id, auth_headers=auth_headers)
         key = cache_key(account_id, fan_id)
         avoid = list(self.recent_drafts.get(key, [])) if key else []
         messages = build_chat_payload(
@@ -810,6 +1114,7 @@ class OFManagerLocalAI:
                 fan_id,
                 data.get("instruction"),
                 bool(data.get("selling")),
+                auth_headers=forwarded_svc_headers(flow),
             )
             flow.response = http.Response.make(
                 200,
@@ -841,11 +1146,36 @@ class OFManagerLocalAI:
         if http is None or not _is_svc(flow) or flow.response is None:
             return
         path = flow.request.path.split("?", 1)[0]
-        if path == GET_MESSAGES_PATH and flow.request.method.upper() == "GET":
+        method = flow.request.method.upper()
+        if path == GET_MESSAGES_PATH and method == "GET":
             self._cache_get_messages(flow)
             return
-        if path == COMPOSE_PATH and flow.request.method.upper() == "POST":
+        if path in {SEND_MESSAGE_PATH, RECORD_OUTGOING_PATH} and method == "POST":
+            self._cache_mutation_messages(flow, source="sendMessage" if path == SEND_MESSAGE_PATH else "recordOutgoing")
+            return
+        if path == COMPOSE_PATH and method == "POST":
             self._maybe_fallback_compose(flow)
+
+    def websocket_message(self, flow: Any) -> None:
+        if not _is_svc(flow):
+            return
+        try:
+            messages = getattr(getattr(flow, "websocket", None), "messages", None)
+            if not messages:
+                return
+            frame = messages[-1]
+            raw = getattr(frame, "content", None)
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            payload = read_json_text(raw) if isinstance(raw, str) else raw
+            if payload is None:
+                return
+            account_id, fan_id, items = extract_live_event(payload)
+            if account_id and fan_id and items:
+                self.remember_messages(account_id, fan_id, items)
+                safe_log(f"cached websocket messages count={len(self.cached_history(account_id, fan_id))}")
+        except Exception as exc:
+            safe_log(f"websocket cache skipped: {type(exc).__name__}")
 
     def _cache_get_messages(self, flow: Any) -> None:
         if flow.response.status_code != 200:
@@ -862,6 +1192,25 @@ class OFManagerLocalAI:
                 safe_log(f"cached getMessages count={len(self.cached_history(account_id, fan_id))}")
         except Exception as exc:
             safe_log(f"getMessages cache skipped: {type(exc).__name__}")
+
+    def _cache_mutation_messages(self, flow: Any, source: str = "sendMessage") -> None:
+        if getattr(flow.response, "status_code", 0) != 200:
+            return
+        try:
+            request_payload = read_json_text(flow.request.get_text()) or {}
+            account_id, fan_id = extract_live_event(request_payload)[:2]
+            if not account_id or not fan_id:
+                ids = extract_trpc_payload(request_payload) or unwrap_trpc_data(request_payload)
+                account_id, fan_id = input_ids(ids)
+            payload = read_json_text(flow.response.get_text())
+            messages = extract_messages(payload) if payload is not None else []
+            if not messages:
+                _, _, messages = extract_live_event(payload)
+            if account_id and fan_id and messages:
+                self.remember_messages(account_id, fan_id, messages)
+                safe_log(f"cached {source} count={len(self.cached_history(account_id, fan_id))}")
+        except Exception as exc:
+            safe_log(f"{source} cache skipped: {type(exc).__name__}")
 
     def _maybe_fallback_compose(self, flow: Any) -> None:
         config = self.reload_config()
@@ -885,6 +1234,7 @@ class OFManagerLocalAI:
                 fan_id,
                 data.get("instruction"),
                 bool(data.get("selling")),
+                auth_headers=forwarded_svc_headers(flow),
             )
             _set_json_response(flow, 200, body)
             safe_log(f"compose replaced with LM Studio (remote status={remote_status})")
