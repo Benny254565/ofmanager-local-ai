@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.0b). Leave empty to build artifacts without publishing a release."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}".Trim()) {
+            $tag = "${{ inputs.tag }}".Trim()
+          }
+
+          $publish = $false
+          if ($tag) {
+            $publish = $true
+          } else {
+            $sha = $env:GITHUB_SHA
+            $tag = "dev-" + $sha.Substring(0, 7)
+          }
+
+          $prerelease = [bool]($tag -match '(?i)(?:[-.]?(?:beta|rc)|b)\d*$')
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "publish=$($publish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "prerelease=$($prerelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "tag=$tag publish=$($publish.ToString().ToLower()) prerelease=$($prerelease.ToString().ToLower())"
+
+      - name: Build standalone app
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+
+      - name: Zip build and write SHA256
+        id: package
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $name = "OFManagerLocalAI-$tag-windows-x64.zip"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "release-upload"
+          $src = Join-Path $env:GITHUB_WORKSPACE "release\OFManagerLocalAI"
+          $exe = Join-Path $src "OFManagerLocalAI.exe"
+          if (-not (Test-Path $exe)) { throw "Built exe not found: $exe" }
+
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = Join-Path $outDir $name
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path $src -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          $shaName = "$name.sha256"
+          $shaPath = Join-Path $outDir $shaName
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $name`n")
+          "zip=$name" >> $env:GITHUB_OUTPUT
+          "checksum=$shaName" >> $env:GITHUB_OUTPUT
+          Write-Host "Created $name ($((Get-Item $zipPath).Length) bytes), sha256=$hash"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OFManagerLocalAI-${{ steps.version.outputs.tag }}-windows-x64
+          path: release-upload/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: OFManager Local AI ${{ steps.version.outputs.tag }}
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          files: |
+            release-upload/OFManagerLocalAI-${{ steps.version.outputs.tag }}-windows-x64.zip
+            release-upload/OFManagerLocalAI-${{ steps.version.outputs.tag }}-windows-x64.zip.sha256
+          body: |
+            Windows x64 standalone build of OFManager Local AI.
+
+            ## Install
+            1. Download `OFManagerLocalAI-${{ steps.version.outputs.tag }}-windows-x64.zip`.
+            2. Unzip the archive and run `OFManagerLocalAI\OFManagerLocalAI.exe` (keep the `_internal` folder next to the exe).
+            3. Start your OpenAI-compatible server (for example LM Studio) and press **Turn ON**.
+
+            A SHA-256 checksum is attached. See the README for `config.json` settings, including `system_prompt` and remote servers.

@@ -25,7 +25,7 @@ It does **not** change the Windows system proxy. Only OFManager is launched with
 
 ## Quick start (packaged app)
 
-1. Copy the whole `OFManagerLocalAI` folder to the PC (keep `_internal` next to the exe).
+1. Copy the whole `OFManagerLocalAI` folder to the PC (keep `_internal` next to the exe), or unzip a build from [Releases](https://github.com/Benny254565/ofmanager-local-ai/releases).
 2. Start your AI server and load a model.
 3. Run `OFManagerLocalAI.exe`.
 4. Choose **Local PC** or **Remote Server**, then press **Turn ON**.
@@ -61,15 +61,80 @@ py -3 toggle_proxy.py server https://your-tunnel.example.com
 
 Copy `config.example.json` to `config.json` and edit `system_prompt` to match the creator's voice.
 
+## Configuring `config.json`
+
+Settings live in a JSON file named `config.json`. You can edit it in any text editor (the app and CLI also update the common keys). The addon reloads the file automatically, so most edits apply on the **next AI reply** without restarting. Changes to `proxy_host` or `proxy_port` need **Turn OFF** and then **Turn ON**.
+
+### Where the file lives
+
+- **Packaged app (default):** `%APPDATA%\OFManagerLocalAI\config.json`. Created on first run from the bundled `config.default.json`.
+- **Portable packaged app:** next to `OFManagerLocalAI.exe`, if you place a `config.json` there or add an empty file named `portable`.
+- **Running from source:** next to `toggle_proxy.py`. If you do not have one yet, copy `config.example.json` to `config.json`.
+
+Do not commit your live `config.json` if it contains a private prompt, API tokens, or server URLs you want to keep private.
+
+### What each key does
+
+| Key | What it does |
+| --- | --- |
+| `mode` | `"always"` sends every AI compose request to your server. `"fallback"` uses OFManager's AI unless it fails, returns nothing, or refuses. |
+| `server_mode` | `"local"` talks to LM Studio on this PC at `http://127.0.0.1:1234/v1`. `"remote"` uses `remote_server_url`. |
+| `lm_studio_url` | Kept in sync with the active server. In local mode the app always uses `http://127.0.0.1:1234/v1`. |
+| `remote_server_url` | OpenAI-compatible server for remote mode. Accepts `192.168.1.50:1234`, `http://host:1234`, or `https://your-tunnel.example.com`. A `/v1` suffix is added if missing. |
+| `api_key` | Optional Bearer token. A bare value is sent as `Authorization: Bearer ...`. A value that already starts with `Bearer ` is sent as-is. |
+| `cf_access_client_id` | Optional Cloudflare Access service-token id (`CF-Access-Client-Id`). |
+| `cf_access_client_secret` | Optional Cloudflare Access service-token secret (`CF-Access-Client-Secret`). |
+| `api_headers` | Optional extra HTTP headers as a JSON object, for example `{ "X-Custom-Header": "value" }`. |
+| `model` | Model id to request, or `"auto"` to use the model currently loaded on the server. |
+| `temperature` | Sampling temperature (default `0.7`). Higher is more varied; lower is more consistent. |
+| `top_p` | Nucleus sampling (default `0.9`). |
+| `top_k` | Top-k sampling (default `64`). |
+| `min_p` | Minimum probability floor (default `0.05`). |
+| `repeat_penalty` | Penalty for repeated tokens (default `1.1`). |
+| `max_tokens` | Maximum tokens in one reply (default `220`). Keep this modest for short chat messages. |
+| `timeout_seconds` | How long to wait for the model (default `90`). |
+| `max_history` | How many prior chat turns to send to the model (default `40`). |
+| `proxy_host` / `proxy_port` | Local mitmproxy listen address (default `127.0.0.1` / `8899`). OFManager is launched with `--proxy-server=http://127.0.0.1:8899`. |
+| `system_prompt` | Instructions that define the creator's voice, style, and rules (see below). |
+
+Optional advanced keys: set `ofmanager_exe` if OFManager is not installed in the default location, or `mitmdump_exe` to point at a specific `mitmdump.exe`.
+
+### Customizing `system_prompt`
+
+`system_prompt` is the main way to match a creator's voice. Edit the string in `config.json` (keep it valid JSON: use `\n` for line breaks, and `\"` around quotes). A good prompt usually includes:
+
+- **Role and person:** write in the first person as the creator in a private chat.
+- **Tone:** confident, playful, formal, dry, and so on, plus any spelling or emoji habits.
+- **Shape of a reply:** one short ready-to-send message, plain text only, no HTML, hashtags, or labels.
+- **Hard rules:** do not invent prices or promises that are not already in the chat; everyone mentioned is a consenting adult (18+).
+- **Optional examples:** a few sample replies in the creator's voice help the model stay consistent.
+
+`config.example.json` and `config.default.json` include a complete starting prompt you can copy and rewrite.
+
+### Pointing at a local or remote server
+
+Use **Local PC** in the app (or `"server_mode": "local"`) when LM Studio is running on the same computer, with a model loaded on port 1234.
+
+For another machine on your LAN, or a Cloudflare Tunnel, switch to **Remote Server** and set the address in the app, or set:
+
+```json
+"server_mode": "remote",
+"remote_server_url": "http://192.168.1.50:1234/v1"
+```
+
+If the tunnel is protected by Cloudflare Access, fill in `cf_access_client_id` and `cf_access_client_secret`. If the server expects a key, set `api_key`.
+
 ## Build a standalone Windows app
 
-On a Windows PC that already has Python 3.12 and mitmproxy installed:
+On a Windows PC with Python 3.12+:
 
 ```powershell
 .\build_exe.ps1
 ```
 
-The app is written to `release\OFManagerLocalAI\OFManagerLocalAI.exe` (the `_internal` folder must travel with it).
+The script uses the official mitmproxy install at `C:\Program Files\mitmproxy` when present, or downloads the official Windows build if it is not installed (for example on GitHub Actions).
+
+The app is written to `release\OFManagerLocalAI\OFManagerLocalAI.exe` (the `_internal` folder must travel with it). Windows x64 builds are also published on the [Releases](https://github.com/Benny254565/ofmanager-local-ai/releases) page.
 
 ## Privacy
 
