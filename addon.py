@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -158,6 +159,11 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 LOCAL_LM_STUDIO_URL = "http://127.0.0.1:1234/v1"
 LOCAL_SERVER_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# Health checks and connect attempts must fail quickly when nothing is listening.
+# A black-holed port (or a dead system proxy) used to sit on the full read timeout.
+LOCAL_HEALTH_CONNECT_TIMEOUT = 0.5
+REMOTE_HEALTH_CONNECT_TIMEOUT = 2.0
+OFFLINE_CONNECT_TIMEOUT = 2.0
 
 
 def normalize_server_url(raw: str) -> str:
@@ -193,6 +199,92 @@ def is_local_server_url(url: str) -> bool:
     except ValueError:
         parsed = urllib.parse.urlparse(url or "")
     return (parsed.hostname or "").lower() in LOCAL_SERVER_HOSTS
+
+
+def split_server_host_port(url: str) -> tuple[str, int]:
+    """Return the host and TCP port for an OpenAI-compatible base URL."""
+    text = (url or "").strip()
+    if text and "://" not in text:
+        try:
+            text = normalize_server_url(text)
+        except ValueError:
+            pass
+    parsed = urllib.parse.urlparse(text)
+    host = parsed.hostname or ""
+    if parsed.port:
+        port = int(parsed.port)
+    elif parsed.scheme == "https":
+        port = 443
+    elif parsed.scheme == "http":
+        port = 80
+    else:
+        port = 0
+    return host, port
+
+
+def health_connect_timeout(url: str) -> float:
+    """Short connect budget so an offline server cannot stall the UI."""
+    return LOCAL_HEALTH_CONNECT_TIMEOUT if is_local_server_url(url) else REMOTE_HEALTH_CONNECT_TIMEOUT
+
+
+def tcp_reachable(host: str, port: int, timeout: float) -> bool:
+    """True when a TCP handshake to host:port finishes within timeout."""
+    if not host or port <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=max(0.05, float(timeout))):
+            return True
+    except OSError:
+        return False
+
+
+def is_offline_error(exc: BaseException) -> bool:
+    """Connection failures that will not succeed if retried immediately."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    text = str(exc).lower()
+    if any(token in text for token in ("not reachable", "connection refused", "actively refused", "10061", "unreachable")):
+        return True
+    if isinstance(exc, ConnectionError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, ConnectionError):
+            return True
+        reason_text = str(reason or text).lower()
+        if any(token in reason_text for token in ("refused", "unreachable", "not reachable", "network is unreachable", "no route")):
+            return True
+    return False
+
+
+def compose_failure_copy(config: dict[str, Any] | None, exc: BaseException) -> tuple[str, str]:
+    """User-facing compose error text and a short reason label."""
+    config = config or {}
+    remote = str(config.get("server_mode") or "local").strip().lower() == "remote"
+    detail = str(exc).lower()
+    offline = is_offline_error(exc) or any(
+        token in detail
+        for token in ("10061", "refused", "unreachable", "timed out", "timeout", "failed to establish", "not reachable")
+    )
+    if remote:
+        if offline:
+            return (
+                "The remote AI server isn't reachable. Check the address, tunnel, and that a model is loaded, then try again.",
+                "Remote AI server unavailable",
+            )
+        return (
+            "The remote AI server didn't return a reply. Check the address, API token, and that a model is loaded, then try again.",
+            "Remote AI server error",
+        )
+    if offline:
+        return (
+            "Local LM Studio isn't running or didn't return a reply. Start the server in LM Studio, load a model, then try again.",
+            "Local LM Studio unavailable",
+        )
+    return (
+        "The local model didn't return a reply. Click the AI button again, or check that LM Studio still has a model loaded.",
+        "Local LM Studio unavailable",
+    )
 
 
 def active_lm_studio_url(config: dict[str, Any] | None) -> str:
@@ -750,8 +842,17 @@ def http_json(
         merged.update(headers)
     for key, value in merged.items():
         request.add_header(key, value)
+    # Direct connection. urllib would otherwise honor a system/env proxy, and a
+    # dead proxy turns "LM Studio isn't running" into a multi-second hang — even
+    # for 127.0.0.1, which Windows does not treat as <local>.
+    host, port = split_server_host_port(url)
+    connect_timeout = min(OFFLINE_CONNECT_TIMEOUT, max(0.2, float(timeout or OFFLINE_CONNECT_TIMEOUT)))
+    where = f"{host}:{port}" if host else (url or "the AI server")
+    if not tcp_reachable(host, port, connect_timeout):
+        raise TimeoutError(f"AI server is not reachable at {where}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
@@ -776,29 +877,42 @@ def lm_studio_base_url(config: dict[str, Any] | None) -> str:
 
 def resolve_model(config: dict[str, Any]) -> str:
     configured = str(config.get("model") or "auto").strip()
-    base = lm_studio_base_url(config)
-    timeout = float(config.get("timeout_seconds") or 30)
     if configured and configured.lower() != "auto":
         return configured
-    # Prefer a currently loaded model (OpenAI /v1/models lists the whole catalog).
+    base = lm_studio_base_url(config)
+    # Model discovery is a metadata call. Keep it much shorter than generation
+    # so an offline server fails before the chat timeout (often 90s) starts.
+    timeout = min(float(config.get("timeout_seconds") or 30), 3.0)
     api_root = base[:-3] if base.endswith("/v1") else base.rsplit("/", 1)[0]
-    try:
-        native = http_json(f"{api_root}/api/v0/models", timeout=min(timeout, 10), config=config)
-        models = native.get("data")
-        if isinstance(models, list):
+    urls = [f"{api_root}/api/v0/models", f"{base}/models"]
+    saw_listing = False
+    last_error: Exception | None = None
+    for index, url in enumerate(urls):
+        try:
+            payload = http_json(url, timeout=timeout, config=config)
+        except Exception as exc:
+            if is_offline_error(exc):
+                raise RuntimeError(str(exc) or "AI server is not reachable") from exc
+            last_error = exc
+            continue
+        saw_listing = True
+        models = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            continue
+        if index == 0:
             for item in models:
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
                 if str(item.get("state") or "").lower() == "loaded" and str(item.get("type") or "") != "embedding":
                     return str(item["id"])
-    except Exception:
-        pass
-    payload = http_json(f"{base}/models", timeout=min(timeout, 10), config=config)
-    models = payload.get("data")
-    if isinstance(models, list):
+            continue
         for item in models:
             if isinstance(item, dict) and item.get("id"):
                 return str(item["id"])
+    if saw_listing:
+        raise RuntimeError("LM Studio has no model loaded")
+    if last_error is not None:
+        raise RuntimeError(str(last_error) or type(last_error).__name__) from last_error
     raise RuntimeError("LM Studio has no model loaded")
 
 
@@ -869,6 +983,10 @@ def call_lm_studio(config: dict[str, Any], messages: list[dict[str, str]]) -> tu
         except Exception as exc:
             last_error = str(exc) or type(exc).__name__
             safe_log(f"LM Studio request failed attempt={attempt + 1}: {type(exc).__name__}: {last_error[:180]}")
+            # Empty generations are worth one retry. A dead server is not:
+            # a second 90s timeout is what made the app feel frozen.
+            if is_offline_error(exc):
+                break
             continue
         used_model = str(response.get("model") or model)
         text, finish, completion_tokens, _ = _content_from_completion(response)
@@ -1271,16 +1389,12 @@ class OFManagerLocalAI:
         except Exception as exc:
             detail = str(exc)[:200]
             safe_log(f"compose always-mode failed: {type(exc).__name__}: {detail}")
-            lowered = detail.lower()
-            if any(token in lowered for token in ("10061", "refused", "unreachable", "timed out", "timeout", "failed to establish")):
-                user_text = "Local LM Studio isn't running or didn't return a reply. Start the server in LM Studio, load a model, then try again."
-            else:
-                user_text = "The local model didn't return a reply. Click the AI button again, or check that LM Studio still has a model loaded."
+            user_text, why = compose_failure_copy(config, exc)
             body = format_compose_response(
                 user_text,
                 "local-error",
                 0,
-                why="Local LM Studio unavailable",
+                why=why,
             )
             flow.response = http.Response.make(
                 200,

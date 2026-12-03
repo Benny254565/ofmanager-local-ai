@@ -11,11 +11,12 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def prepare_home() -> tuple[Path, Path]:
@@ -584,10 +585,38 @@ def restart_ofmanager(with_proxy: bool, launch_if_closed: bool = True) -> str:
     return "left stopped"
 
 
+def _status_model_from_native(payload: Any) -> str | None:
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return None
+    for item in models:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        if str(item.get("state") or "").lower() == "loaded" and str(item.get("type") or "") != "embeddings":
+            return str(item["id"])
+    return None
+
+
+def _status_model_from_openai(payload: Any) -> str | None:
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return None
+    for item in models:
+        if isinstance(item, dict) and item.get("id") and "embed" not in str(item.get("id")).lower():
+            return str(item["id"])
+    return None
+
+
 def lm_studio_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Probe the selected AI server without hanging on a closed port.
+
+    A TCP connect with a short timeout runs first. When nothing is listening,
+    the HTTP calls (previously two sequential requests, 3s each) are skipped.
+    """
     config = config or load_config()
     base = addon.lm_studio_base_url(config)
-    result = {
+    host, port = addon.split_server_host_port(base)
+    result: dict[str, Any] = {
         "reachable": False,
         "model": None,
         "error": None,
@@ -595,36 +624,33 @@ def lm_studio_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "display_url": addon.display_server_url(base),
         "server_mode": config.get("server_mode") or "local",
     }
-    # Prefer a currently loaded model when the native API is available.
-    api_root = base[:-3] if base.endswith("/v1") else base
-    try:
-        native = addon.http_json(f"{api_root}/api/v0/models", timeout=3, config=config)
-        result["reachable"] = True
-        models = native.get("data") if isinstance(native, dict) else None
-        if isinstance(models, list):
-            for item in models:
-                if not isinstance(item, dict) or not item.get("id"):
-                    continue
-                if str(item.get("state") or "").lower() == "loaded" and str(item.get("type") or "") != "embeddings":
-                    result["model"] = str(item["id"])
-                    break
-    except Exception:
-        pass
-    if result["reachable"] and result["model"]:
+    if not addon.tcp_reachable(host, port, addon.health_connect_timeout(base)):
+        result["error"] = "offline"
         return result
-    try:
-        payload = addon.http_json(f"{base}/models", timeout=3, config=config)
+    api_root = base[:-3] if base.endswith("/v1") else base
+    remote = str(config.get("server_mode") or "local").strip().lower() == "remote"
+    # Remote OpenAI-compatible servers (Anvil-LLM, a Cloudflare tunnel, ...) do
+    # not implement LM Studio's /api/v0/models. Don't wait on that 404/hang.
+    probes: list[tuple[str, str]] = []
+    if not remote:
+        probes.append(("native", f"{api_root}/api/v0/models"))
+    probes.append(("openai", f"{base}/models"))
+    for kind, url in probes:
+        try:
+            payload = addon.http_json(url, timeout=2.0, config=config)
+        except Exception as exc:
+            if not result["reachable"]:
+                result["error"] = type(exc).__name__
+            if addon.is_offline_error(exc):
+                break
+            continue
         result["reachable"] = True
-        if not result["model"]:
-            models = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(models, list):
-                for item in models:
-                    if isinstance(item, dict) and item.get("id") and "embed" not in str(item.get("id")).lower():
-                        result["model"] = str(item["id"])
-                        break
-    except Exception as exc:
-        if not result["reachable"]:
-            result["error"] = type(exc).__name__
+        result["error"] = None
+        model = _status_model_from_native(payload) if kind == "native" else _status_model_from_openai(payload)
+        if model:
+            result["model"] = model
+            if kind == "native":
+                return result
     return result
 
 
@@ -731,33 +757,140 @@ def set_mode(mode: str) -> dict[str, Any]:
     normalized = str(mode).strip().lower()
     if normalized not in {"fallback", "always"}:
         raise ValueError("mode must be 'fallback' or 'always'")
-    save_config({"mode": normalized})
-    return proxy_status()
+    # Disk only. Callers that want reachability should probe separately so a
+    # click in the GUI never waits on a dead AI server.
+    return save_config({"mode": normalized})
 
 
 def set_server(target: str | None) -> dict[str, Any]:
-    """Switch between the local LM Studio and a remote OpenAI-compatible server."""
+    """Switch between the local LM Studio and a remote OpenAI-compatible server.
+
+    Persists config and returns it. Does not probe the network.
+    """
     text = "" if target is None else str(target).strip()
     lowered = text.lower()
     if not text or lowered in {"local", "localhost", "127.0.0.1", "pc"}:
-        save_config({
+        return save_config({
             "server_mode": "local",
             "lm_studio_url": addon.LOCAL_LM_STUDIO_URL,
         })
-        return proxy_status()
     url = addon.normalize_server_url(text)
     if addon.is_local_server_url(url):
-        save_config({
+        return save_config({
             "server_mode": "local",
             "lm_studio_url": addon.LOCAL_LM_STUDIO_URL,
         })
-        return proxy_status()
-    save_config({
+    return save_config({
         "server_mode": "remote",
         "remote_server_url": url,
         "lm_studio_url": url,
     })
-    return proxy_status()
+
+
+def plan_server_choice(selection: str, typed_address: str, saved_remote_url: str) -> dict[str, Any]:
+    """Decide how the Local / Remote controls should react to a click or Save.
+
+    Selecting Remote with an empty address keeps Remote selected and enables the
+    fields. It does not write config and it does not fall back to Local — that
+    fallback made the option look like a placeholder that couldn't be used.
+    """
+    mode = str(selection or "local").strip().lower()
+    if mode != "remote":
+        return {
+            "ui_mode": "local",
+            "fields_enabled": False,
+            "pending_remote": False,
+            "persist": "local",
+            "url": "",
+            "note": "Using this PC at 127.0.0.1:1234",
+            "error": None,
+        }
+    address = str(typed_address or "").strip()
+    if not address:
+        address = addon.display_server_url(str(saved_remote_url or "").strip())
+    if not address:
+        return {
+            "ui_mode": "remote",
+            "fields_enabled": True,
+            "pending_remote": True,
+            "persist": None,
+            "url": "",
+            "note": "Enter a server address, then press Save. A LAN address (192.168.1.50:1234) or an https:// tunnel both work.",
+            "error": None,
+        }
+    try:
+        url = addon.normalize_server_url(address)
+    except ValueError as exc:
+        return {
+            "ui_mode": "remote",
+            "fields_enabled": True,
+            "pending_remote": True,
+            "persist": None,
+            "url": "",
+            "note": str(exc),
+            "error": str(exc),
+        }
+    if addon.is_local_server_url(url):
+        return {
+            "ui_mode": "local",
+            "fields_enabled": False,
+            "pending_remote": False,
+            "persist": "local",
+            "url": addon.LOCAL_LM_STUDIO_URL,
+            "note": "That address is this PC, so Local PC (127.0.0.1:1234) will be used.",
+            "error": None,
+        }
+    display = addon.display_server_url(url)
+    scheme = "https" if url.startswith("https://") else "http"
+    return {
+        "ui_mode": "remote",
+        "fields_enabled": True,
+        "pending_remote": False,
+        "persist": "remote",
+        "url": url,
+        "note": f"Saved {display} ({scheme}). Takes effect on the next AI reply.",
+        "error": None,
+    }
+
+
+def commit_server_choice(
+    selection: str,
+    typed_address: str,
+    saved_remote_url: str,
+    *,
+    saver: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Apply a Local/Remote choice and persist it when the plan says to.
+
+    `saver` defaults to `set_server`. Neither path probes the AI server.
+    """
+    plan = plan_server_choice(selection, typed_address, saved_remote_url)
+    save = saver or set_server
+    if plan["persist"] == "local":
+        save("local")
+    elif plan["persist"] == "remote":
+        save(str(plan["url"]))
+    return plan
+
+
+def next_server_mode_from_refresh(
+    ui_mode: str,
+    config_mode: str,
+    *,
+    pending_remote: bool,
+    fields_focused: bool,
+) -> str:
+    """Mode the radio should show after a status refresh.
+
+    While the user is choosing a remote server that is not saved yet, keep
+    Remote selected. Refresh used to copy `server_mode` from disk and snap the
+    control back to Local, which disabled the address box again.
+    """
+    ui = "remote" if str(ui_mode or "").strip().lower() == "remote" else "local"
+    config = "remote" if str(config_mode or "").strip().lower() == "remote" else "local"
+    if pending_remote or fields_focused:
+        return ui
+    return config
 
 
 def format_status(status: dict[str, Any]) -> str:
@@ -810,7 +943,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             if not args.mode_value:
                 print(f"Current mode: {load_config().get('mode')}")
             else:
-                status = set_mode(args.mode_value)
+                set_mode(args.mode_value)
+                status = proxy_status()
                 print(f"Mode set to {status['mode']} (takes effect on the next AI reply).")
                 print(format_status(status))
         elif command == "server":
@@ -818,7 +952,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 status = proxy_status()
                 print(format_status(status))
             else:
-                status = set_server(args.mode_value)
+                set_server(args.mode_value)
+                status = proxy_status()
                 kind = "Local PC" if status.get("server_mode") != "remote" else "Remote"
                 display = addon.display_server_url(str(status.get("lm_studio_url") or ""))
                 print(f"AI server set to {kind} ({display}). Takes effect on the next AI reply — no OFManager restart needed.")
@@ -895,8 +1030,8 @@ def run_gui() -> None:
 
     root = tk.Tk()
     root.title("OFManager Local AI")
-    root.geometry("460x780")
-    root.minsize(440, 700)
+    root.geometry("460x900")
+    root.minsize(440, 820)
     root.configure(bg="#1f1f23")
     apply_window_icon(root)
 
@@ -912,7 +1047,11 @@ def run_gui() -> None:
     style.configure("Card.TLabel", background="#2a2a30", foreground="#f4f4f5", font=("Segoe UI", 10))
     style.configure("Muted.TLabel", background="#2a2a30", foreground="#a1a1aa", font=("Segoe UI", 9))
     style.configure("Mode.TRadiobutton", background="#2a2a30", foreground="#f4f4f5", font=("Segoe UI", 10))
-    style.map("Mode.TRadiobutton", background=[("active", "#2a2a30")], foreground=[("active", "#ffffff")])
+    style.map(
+        "Mode.TRadiobutton",
+        background=[("active", "#2a2a30"), ("selected", "#2a2a30")],
+        foreground=[("disabled", "#71717a"), ("selected", "#ffffff"), ("active", "#ffffff")],
+    )
 
     outer = ttk.Frame(root, style="Body.TFrame", padding=18)
     outer.pack(fill="both", expand=True)
@@ -920,7 +1059,7 @@ def run_gui() -> None:
     ttk.Label(outer, text="OFManager Local AI", style="Title.TLabel").pack(anchor="w")
     ttk.Label(
         outer,
-        text="Routes OFManager's AI button through LM Studio. Only OFManager is proxied.",
+        text="Routes OFManager's AI button through your AI server. Only OFManager is proxied.",
         style="Sub.TLabel",
         wraplength=380,
     ).pack(anchor="w", pady=(4, 14))
@@ -939,6 +1078,10 @@ def run_gui() -> None:
     cf_id_var = tk.StringVar(value=str(initial.get("cf_access_client_id") or ""))
     cf_secret_var = tk.StringVar(value=str(initial.get("cf_access_client_secret") or ""))
     busy = {"value": False}
+    closing = {"value": False}
+    pending_remote = {"value": False}
+    cached_status: dict[str, Any] = {"value": None}
+    poll = {"inflight": False, "epoch": 0}
 
     card = ttk.Frame(outer, style="Card.TFrame", padding=16)
     card.pack(fill="x")
@@ -1018,6 +1161,8 @@ def run_gui() -> None:
         highlightthickness=1,
         highlightbackground="#3f3f46",
         highlightcolor="#60a5fa",
+        disabledbackground="#232328",
+        disabledforeground="#71717a",
     )
     remote_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
     apply_btn = tk.Button(
@@ -1054,6 +1199,8 @@ def run_gui() -> None:
             highlightthickness=1,
             highlightbackground="#3f3f46",
             highlightcolor="#60a5fa",
+            disabledbackground="#232328",
+            disabledforeground="#71717a",
         )
         entry.pack(fill="x", ipady=4, pady=(0, 4))
         return entry
@@ -1083,128 +1230,213 @@ def run_gui() -> None:
         light.delete("all")
         light.create_oval(2, 2, 16, 16, fill=color, outline="")
 
-    def refresh() -> None:
-        status = proxy_status()
-        running = bool(status.get("running"))
-        status_var.set(f"Proxy {'ON' if running else 'OFF'}  ·  {status.get('proxy')}")
-        set_light("#22c55e" if running else "#71717a")
-        lm = status.get("lm_studio") or {}
-        display = lm.get("display_url") or addon.display_server_url(str(status.get("lm_studio_url") or ""))
-        kind = "Local PC" if (status.get("server_mode") or "local") != "remote" else "Remote"
-        if lm.get("reachable") and lm.get("model"):
-            model = str(lm["model"])
-            short = model if len(model) < 42 else "…" + model[-39:]
-            lm_var.set(f"{kind} ({display}): reachable  ·  {short}")
-        elif lm.get("reachable"):
-            lm_var.set(f"{kind} ({display}): reachable, but no model is loaded")
-        else:
-            lm_var.set(f"{kind} ({display}): not reachable")
-        ofm_var.set("OFManager: running" if status.get("ofmanager_running") else "OFManager: not running")
-        current_mode = str(status.get("mode") or "fallback")
-        if mode_var.get() != current_mode and not busy["value"]:
-            mode_var.set(current_mode)
-        current_server = str(status.get("server_mode") or "local")
-        if server_mode_var.get() != current_server and not busy["value"]:
-            server_mode_var.set(current_server)
-        saved_remote = addon.display_server_url(str(status.get("remote_server_url") or ""))
-        if not remote_entry.focus_get() is remote_entry and saved_remote and remote_var.get().strip() == "":
-            remote_var.set(saved_remote)
-        remote_enabled = server_mode_var.get() == "remote"
-        state = "normal" if remote_enabled else "disabled"
+    def remote_fields_focused() -> bool:
+        focused = remote_entry.focus_get()
+        return focused in {remote_entry, token_entry, cf_id_entry, cf_secret_entry}
+
+    def set_remote_controls(enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
         remote_entry.configure(state=state)
         apply_btn.configure(state=state)
         token_entry.configure(state=state)
         cf_id_entry.configure(state=state)
         cf_secret_entry.configure(state=state)
-        button.configure(
-            text="Turn OFF" if running else "Turn ON",
-            bg="#dc2626" if running else "#16a34a",
-            activebackground="#b91c1c" if running else "#15803d",
-            state="disabled" if busy["value"] else "normal",
-        )
+
+    def apply_status(status: dict[str, Any]) -> None:
+        """Paint a status snapshot. Never does network or process I/O."""
+        if closing["value"]:
+            return
+        if not isinstance(status, dict) or "running" not in status:
+            return
+        cached_status["value"] = status
+        running = bool(status.get("running"))
+        proxy = status.get("proxy") or ""
+        status_var.set(f"Proxy {'ON' if running else 'OFF'}" + (f"  ·  {proxy}" if proxy else ""))
+        set_light("#22c55e" if running else "#71717a")
+        lm = status.get("lm_studio") or {}
+        if lm:
+            display = lm.get("display_url") or addon.display_server_url(str(status.get("lm_studio_url") or ""))
+            kind = "Local PC" if (status.get("server_mode") or "local") != "remote" else "Remote"
+            if lm.get("reachable") and lm.get("model"):
+                model = str(lm["model"])
+                short = model if len(model) < 42 else "…" + model[-39:]
+                lm_var.set(f"{kind} ({display}): reachable  ·  {short}")
+            elif lm.get("reachable"):
+                lm_var.set(f"{kind} ({display}): reachable, but no model is loaded")
+            elif lm.get("error") == "offline" or not lm.get("reachable"):
+                lm_var.set(f"{kind} ({display}): not reachable")
+        if "ofmanager_running" in status:
+            ofm_var.set("OFManager: running" if status.get("ofmanager_running") else "OFManager: not running")
+        if not busy["value"]:
+            current_mode = str(status.get("mode") or "fallback")
+            if mode_var.get() != current_mode and not remote_fields_focused():
+                mode_var.set(current_mode)
+            try:
+                disk_mode = str(load_config().get("server_mode") or status.get("server_mode") or "local")
+            except Exception:
+                disk_mode = str(status.get("server_mode") or "local")
+            server_mode_var.set(
+                next_server_mode_from_refresh(
+                    server_mode_var.get(),
+                    disk_mode,
+                    pending_remote=pending_remote["value"],
+                    fields_focused=remote_fields_focused(),
+                )
+            )
+            saved_remote = addon.display_server_url(str(status.get("remote_server_url") or ""))
+            if (
+                saved_remote
+                and not remote_var.get().strip()
+                and not remote_fields_focused()
+                and not pending_remote["value"]
+            ):
+                remote_var.set(saved_remote)
+        set_remote_controls(server_mode_var.get() == "remote")
+        if not busy["value"]:
+            button.configure(
+                text="Turn OFF" if running else "Turn ON",
+                bg="#dc2626" if running else "#16a34a",
+                activebackground="#b91c1c" if running else "#15803d",
+                state="normal",
+            )
+
+    def poll_status() -> None:
+        """Refresh reachability off the GUI thread."""
+        if closing["value"] or poll["inflight"]:
+            return
+        poll["inflight"] = True
+        epoch = poll["epoch"]
+
+        def work() -> None:
+            try:
+                status = proxy_status()
+            except Exception as exc:
+                status = {"error": type(exc).__name__}
+
+            def finish() -> None:
+                poll["inflight"] = False
+                if closing["value"]:
+                    return
+                if epoch != poll["epoch"]:
+                    poll_status()
+                    return
+                apply_status(status)
+
+            try:
+                root.after(0, finish)
+            except Exception:
+                poll["inflight"] = False
+
+        threading.Thread(target=work, name="ofm-status", daemon=True).start()
+
+    def note_config_changed() -> None:
+        poll["epoch"] += 1
 
     def apply_mode() -> None:
         try:
             set_mode(mode_var.get())
+            note_config_changed()
         except Exception as exc:
             messagebox.showerror("OFManager Local AI", str(exc))
-        refresh()
+        poll_status()
 
-    def apply_server_mode() -> None:
-        if server_mode_var.get() == "local":
-            try:
-                set_server("local")
-                server_note_var.set("Using this PC at 127.0.0.1:1234")
-            except Exception as exc:
-                messagebox.showerror("OFManager Local AI", str(exc))
-            refresh()
-            return
-        address = remote_var.get().strip()
-        if not address:
-            saved = addon.display_server_url(str(load_config().get("remote_server_url") or ""))
-            if saved:
-                remote_var.set(saved)
-                address = saved
-        if not address:
-            server_note_var.set("Enter a server address, then press Save.")
-            refresh()
-            return
-        apply_remote_url()
-
-    def apply_remote_url() -> None:
-        address = remote_var.get().strip()
-        if not address:
-            server_note_var.set("Enter a server address, then press Save.")
-            return
+    def apply_server_mode(interactive: bool = True) -> None:
         try:
-            url = addon.normalize_server_url(address)
-            set_server(url)
-            save_config({
-                "api_key": token_var.get().strip(),
-                "cf_access_client_id": cf_id_var.get().strip(),
-                "cf_access_client_secret": cf_secret_var.get().strip(),
-            })
-            remote_var.set(addon.display_server_url(url))
-            scheme = "https" if url.startswith("https://") else "http"
-            server_note_var.set(
-                f"Saved {addon.display_server_url(url)} ({scheme}). Takes effect on the next AI reply."
-            )
+            saved = addon.display_server_url(str(load_config().get("remote_server_url") or ""))
+            plan = commit_server_choice(server_mode_var.get(), remote_var.get(), saved)
         except Exception as exc:
+            if str(server_mode_var.get()) == "remote":
+                pending_remote["value"] = True
+                set_remote_controls(True)
             server_note_var.set(str(exc))
-            messagebox.showerror("OFManager Local AI", str(exc))
+            if interactive:
+                messagebox.showerror("OFManager Local AI", str(exc))
             return
-        refresh()
+        pending_remote["value"] = bool(plan["pending_remote"])
+        server_mode_var.set(str(plan["ui_mode"]))
+        set_remote_controls(bool(plan["fields_enabled"]))
+        if plan.get("note"):
+            server_note_var.set(str(plan["note"]))
+        if plan.get("error"):
+            if interactive:
+                messagebox.showerror("OFManager Local AI", str(plan["error"]))
+            return
+        if plan.get("persist") == "remote" and plan.get("url"):
+            remote_var.set(addon.display_server_url(str(plan["url"])))
+            try:
+                save_config({
+                    "api_key": token_var.get().strip(),
+                    "cf_access_client_id": cf_id_var.get().strip(),
+                    "cf_access_client_secret": cf_secret_var.get().strip(),
+                })
+            except Exception as exc:
+                server_note_var.set(str(exc))
+                if interactive:
+                    messagebox.showerror("OFManager Local AI", str(exc))
+                return
+        if plan.get("persist"):
+            note_config_changed()
+            poll_status()
+
+    def apply_remote_url(interactive: bool = True) -> None:
+        server_mode_var.set("remote")
+        apply_server_mode(interactive=interactive)
 
     def toggle() -> None:
         if busy["value"]:
             return
+        snapshot = cached_status["value"] or {}
+        running = bool(snapshot.get("running"))
+        if not running:
+            lm = snapshot.get("lm_studio") if isinstance(snapshot.get("lm_studio"), dict) else None
+            if isinstance(lm, dict) and not lm.get("reachable"):
+                display = lm.get("display_url") or addon.display_server_url(str(snapshot.get("lm_studio_url") or ""))
+                proceed = messagebox.askyesno(
+                    "AI server isn't reachable",
+                    f"The selected AI server doesn't appear to be running at {display}.\n\n"
+                    "Turn the proxy on anyway? AI replies will fail until that server is reachable and a model is loaded.",
+                )
+                if not proceed:
+                    return
         busy["value"] = True
-        button.configure(state="disabled")
+        button.configure(state="disabled", text="Working…")
         root.update_idletasks()
-        try:
-            running = bool(proxy_status().get("running"))
-            if running:
-                turn_off()
-            else:
-                lm = lm_studio_status()
-                if not lm.get("reachable"):
-                    display = lm.get("display_url") or addon.display_server_url(addon.lm_studio_base_url(load_config()))
-                    proceed = messagebox.askyesno(
-                        "AI server isn't reachable",
-                        f"The selected AI server doesn't appear to be running at {display}.\n\n"
-                        "Turn the proxy on anyway? AI replies will fail until that server is reachable and a model is loaded.",
-                    )
-                    if not proceed:
-                        return
-                turn_on()
-        except Exception as exc:
-            messagebox.showerror("OFManager Local AI", str(exc))
-        finally:
-            busy["value"] = False
-            refresh()
+
+        def work() -> None:
+            error: Exception | None = None
+            try:
+                if running:
+                    turn_off()
+                else:
+                    turn_on()
+            except Exception as exc:
+                error = exc
+
+            def done() -> None:
+                busy["value"] = False
+                if closing["value"]:
+                    return
+                if error is not None:
+                    messagebox.showerror("OFManager Local AI", str(error))
+                now_on = running if error is not None else not running
+                button.configure(
+                    text="Turn OFF" if now_on else "Turn ON",
+                    bg="#dc2626" if now_on else "#16a34a",
+                    activebackground="#b91c1c" if now_on else "#15803d",
+                    state="normal",
+                )
+                note_config_changed()
+                poll_status()
+
+            try:
+                root.after(0, done)
+            except Exception:
+                busy["value"] = False
+
+        threading.Thread(target=work, name="ofm-toggle", daemon=True).start()
 
     button.configure(command=toggle)
-    remote_entry.bind("<Return>", lambda _event: apply_remote_url())
+    remote_entry.bind("<Return>", lambda _event: apply_remote_url(True))
     remote_entry.bind("<FocusOut>", lambda _event: maybe_autosave_remote())
 
     def maybe_autosave_remote() -> None:
@@ -1217,16 +1449,16 @@ def run_gui() -> None:
             current = str(load_config().get("remote_server_url") or "")
             url = addon.normalize_server_url(address)
             if url != current:
-                apply_remote_url()
+                apply_remote_url(interactive=False)
         except ValueError:
             pass
 
     def tick() -> None:
+        if closing["value"]:
+            return
         if not busy["value"]:
-            refresh()
+            poll_status()
         root.after(2500, tick)
-
-    closing = {"value": False}
 
     def on_close() -> None:
         if closing["value"]:
@@ -1257,7 +1489,10 @@ def run_gui() -> None:
     root.protocol("WM_DELETE_WINDOW", on_close)
     install_quit_cleanup_handlers(on_signal=on_close)
 
-    refresh()
+    set_remote_controls(server_mode_var.get() == "remote")
+    if server_mode_var.get() == "local":
+        server_note_var.set("Using this PC at 127.0.0.1:1234")
+    poll_status()
     root.after(2500, tick)
     root.mainloop()
 
